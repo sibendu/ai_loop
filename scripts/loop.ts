@@ -200,12 +200,16 @@ async function waitForDevServer(context: RunContext) {
 }
 
 function planPrompt(feature: string) {
-  return `You are the planner in a local feature-delivery loop. Read AGENTS.md, CLAUDE.md, and docs/orchestrator-design.md. Inspect the repository without modifying it.
+  return `You are the planner in a local feature-delivery loop. Read AGENTS.md, CLAUDE.md, docs/orchestrator-design.md, and relevant repository files without modifying them.
 
 Feature request:
 ${feature}
 
-Return only JSON matching the supplied schema. Create a small, dependency-aware plan. Every acceptance criterion must be objectively verifiable. Mark mayChangeDatabase true only if the step needs a Prisma schema or migration change. Do not include commits, pushes, deployments, destructive resets, or production actions.`;
+Return only final JSON matching the supplied schema.
+
+The plan must be an implementation plan for the requested feature itself. Do not return a plan for inspecting the repository, clarifying the feature, starting the loop, planning the feature, implementing generic steps, verifying generically, or committing. The orchestrator has already handled run setup.
+
+Create a small, dependency-aware feature plan with concrete success criteria that mention the feature's domain objects and user-visible behavior. Every acceptance criterion must be objectively verifiable. Mark mayChangeDatabase true only if the step needs a Prisma schema or migration change. Do not include commits, pushes, deployments, destructive resets, production actions, or secret changes.`;
 }
 
 function implementationPrompt(context: RunContext, step: PlanStep, previousFailure?: string) {
@@ -278,12 +282,66 @@ async function invokeAgent(
   }
 }
 
-function validatePlan(plan: FeaturePlan) {
+const commonFeatureWords = new Set([
+  "about",
+  "account",
+  "after",
+  "allow",
+  "alongwith",
+  "backend",
+  "build",
+  "completion",
+  "either",
+  "existence",
+  "feature",
+  "following",
+  "found",
+  "login",
+  "record",
+  "register",
+  "should",
+  "successful",
+  "their",
+  "there",
+  "user",
+  "using",
+  "would",
+]);
+
+const metaPlanStepIds = new Set([
+  "clarify-feature",
+  "prepare-run",
+  "plan-feature",
+  "implement-steps",
+  "verify-and-review",
+  "commit-result",
+]);
+
+function featureKeywords(feature: string) {
+  return Array.from(new Set(feature.toLowerCase().match(/[a-z0-9]{5,}/g) ?? []))
+    .filter((word) => !commonFeatureWords.has(word))
+    .slice(0, 12);
+}
+
+function validatePlan(plan: FeaturePlan, feature: string) {
   const ids = new Set(plan.steps.map((step) => step.id));
   for (const step of plan.steps) {
+    if (metaPlanStepIds.has(step.id)) {
+      throw new HumanReviewRequired(`The planner returned a loop meta-plan instead of a feature implementation plan at step ${step.id}.`);
+    }
+
     if (step.dependsOn.includes(step.id) || step.dependsOn.some((dependency) => !ids.has(dependency))) {
       throw new HumanReviewRequired(`The plan has invalid dependencies for step ${step.id}.`);
     }
+  }
+
+  const planText = JSON.stringify(plan).toLowerCase();
+  const keywords = featureKeywords(feature);
+  const matches = keywords.filter((keyword) => planText.includes(keyword));
+  if (keywords.length >= 3 && matches.length < 3) {
+    throw new HumanReviewRequired(
+      `The planner returned a plan that is not specific to the feature. Matched keywords: ${matches.join(", ") || "none"}.`,
+    );
   }
 }
 
@@ -408,7 +466,7 @@ async function main() {
     const planSchema = join(context.root, "scripts", "schemas", "plan.schema.json");
     const resultSchema = join(context.root, "scripts", "schemas", "agent-result.schema.json");
     const plan = (await invokeAgent(context, "plan", "read-only", planPrompt(feature), planSchema)) as FeaturePlan;
-    validatePlan(plan);
+    validatePlan(plan, feature);
     await writeFile(join(context.runDirectory, "plan.json"), `${JSON.stringify(plan, null, 2)}\n`, "utf8");
     await appendEvent(context, "plan_accepted", { plan });
 
