@@ -2,7 +2,7 @@
 
 ## Purpose
 
-Build a complex feature from one prompt with low supervision. The orchestrator, not an agent, is the entry point and remains in control until the run is complete, blocked, or escalated.
+Build complex features from prompts with low supervision. The orchestrator, not an agent, is the entry point and remains in control until the run is complete, blocked, or escalated.
 
 ## Start a Run
 
@@ -12,41 +12,65 @@ Start the loop from the repository root:
 npm run loop -- --feature "Add team invitations"
 ```
 
-The orchestrator requires a clean repository, then creates a run ID, audit directory, and dedicated feature branch in the active working directory before any agent is called. This lets the manually started development server refresh the same checkout that Playwright verifies. It stores the original prompt, execution policy, and repository revision in the audit trail.
+Use `--runtime codex-cli` by default. `--runtime claude-cli` uses the same contract, but the Claude Code CLI invocation must be configured before unattended use.
 
 ## Execution Sequence
 
 ```text
 Feature prompt
-  ↓
-Orchestrator starts and initializes run state
-  ↓
-Planner agent → dependency-aware plan with testable success criteria
-  ↓
-Orchestrator validates plan and schedules ready steps
-  ↓
-Implementer agent(s) → sequential by default; parallel only for safe, independent steps
-  ↓
-Verifier agent → lint, type checks, Prisma migration checks, and Playwright against http://localhost:3000
-  ↓
-Reviewer agent → compares evidence and diff against the original criteria
-  ├─ failed evidence → Orchestrator retries or invokes Recovery agent
-  ├─ ambiguity/risk → Orchestrator requests human review
-  └─ approved → Final verification and guarded commit on the feature branch
+  -> Orchestrator initializes run state
+  -> Environment verifier checks Node/npm, Prisma/PostgreSQL, Playwright/browser, and dev server
+  -> Planner creates plan + acceptance contract + test contract + truth table
+  -> Orchestrator validates plan and acquires locks
+  -> Implementer performs dependency-safe steps
+  -> Verifier runs lint, typecheck, Prisma checks, Playwright
+  -> Reviewer checks evidence matrix against the contract
+  -> Fixable gap: Recovery agent patches and re-verifies
+  -> Ambiguity/risk: human review
+  -> Approved: final build and guarded commit
 ```
 
-## Responsibilities
+## Definition of Done Contract
 
-The orchestrator owns scheduling, retries, branch lifecycle, time limits, event logging, verification gates, and commits. Agents may plan, change code, add tests, and report evidence, but cannot decide that a failed check is acceptable or commit independently.
+Every plan must include:
 
-## Runtime Adapters
+- `acceptanceContract`: criteria with required evidence.
+- `testContract`: planned tests/evidence for each criterion before implementation starts.
+- `truthTable`: success, failure, missing-data, and edge-case scenarios.
 
-The first adapter uses Codex CLI. A Claude Code CLI adapter will consume the same feature contract, assigned-step format, and normalized events. Desktop surfaces are for inspection and human intervention; unattended execution uses a local CLI adapter.
+Reviewer approval requires code evidence, test evidence, and verification evidence for every contract item.
+
+## Locks and Parallel Safety
+
+The v2 single-run orchestrator records lock intent. A multi-feature scheduler must enforce these locks across worktrees. Database overlap is a hard stop:
+
+- If a feature may touch Prisma, migrations, SQL, seed data, or runtime DB state, acquire `db:global`.
+- No two DB-touching features may run in parallel.
+- If DB involvement is uncertain, classify the feature as DB-touching.
 
 ## Audit Trail
 
-Each run writes to `.ai-loop/runs/<run-id>/`: `feature.md`, `plan.json`, `events.jsonl`, command logs, Playwright traces/screenshots/reports, agent results, and `result.json`. The directory is excluded from Git. Secrets and raw database URLs must never be written there.
+Each run writes durable history to `.ai-loop/runs/<run-id>/`: `feature.md`, `environment.json`, `plan.json`, `events.jsonl`, command logs, Playwright artifacts, agent results, and `result.json`.
+
+Audit logging is secret-safe by enforcement:
+
+- command output is redacted before persistence;
+- direct orchestrator env dumps are blocked;
+- `.env` checks report presence only;
+- run artifacts are redacted and scanned before final result.
+
+## Human Review Categories
+
+Runs pause with one category:
+
+- `ambiguous_requirement`
+- `security_risk`
+- `db_overlap`
+- `destructive_db_change`
+- `external_dependency`
+- `tooling_failure`
+- `reviewer_rejected_evidence`
 
 ## Commit Policy
 
-The orchestrator commits only after all plan criteria have verified evidence, the final gates pass, and the reviewer approves. It never merges, pushes, deploys, or performs destructive database operations automatically. Any unclear requirement, risky migration, or exhausted retry budget pauses for human review.
+The orchestrator commits only after all contract criteria have verified evidence, the final gates pass, and the reviewer approves. It never merges, pushes, deploys, or performs destructive database operations automatically.

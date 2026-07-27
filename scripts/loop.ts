@@ -1,9 +1,19 @@
-import { appendFile, mkdir, readFile, writeFile } from "node:fs/promises";
-import { existsSync } from "node:fs";
+import { appendFile, mkdir, readFile, readdir, writeFile } from "node:fs/promises";
+import { existsSync, readdirSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { spawn } from "node:child_process";
 
 type RunStatus = "completed" | "blocked" | "needs_human_review" | "failed";
+type AgentRuntime = "codex-cli" | "claude-cli";
+type TestType = "unit" | "integration" | "e2e" | "db" | "static-analysis" | "manual";
+type HumanReviewCategory =
+  | "ambiguous_requirement"
+  | "security_risk"
+  | "db_overlap"
+  | "destructive_db_change"
+  | "external_dependency"
+  | "tooling_failure"
+  | "reviewer_rejected_evidence";
 
 type PlanStep = {
   id: string;
@@ -17,6 +27,24 @@ type PlanStep = {
 type FeaturePlan = {
   summary: string;
   acceptanceCriteria: string[];
+  acceptanceContract: Array<{
+    id: string;
+    criterion: string;
+    requiredEvidence: string[];
+    acceptableTestTypes: TestType[];
+  }>;
+  testContract: Array<{
+    criterionId: string;
+    testName: string;
+    testType: TestType;
+    proves: string[];
+  }>;
+  truthTable: Array<{
+    scenario: string;
+    given: string;
+    when: string;
+    then: string;
+  }>;
   steps: PlanStep[];
 };
 
@@ -25,6 +53,15 @@ type AgentResult = {
   summary: string;
   evidence: string[];
   needsHumanReview: boolean;
+  humanReviewCategory?: HumanReviewCategory;
+  missingEvidence?: Array<{ criterion: string; gap: string }>;
+  recoveryHints?: string[];
+  evidenceMatrix?: Array<{
+    criterion: string;
+    codeEvidence: string;
+    testEvidence: string;
+    verificationEvidence: string;
+  }>;
 };
 
 type CommandResult = {
@@ -40,20 +77,65 @@ type RunContext = {
   feature: string;
   baseRevision: string;
   branch: string;
+  runtime: AgentRuntime;
+  verificationEnvironment: NodeJS.ProcessEnv;
+  environmentReport?: EnvironmentReport;
 };
 
-class HumanReviewRequired extends Error {}
+type EnvironmentReport = {
+  baseUrl: string;
+  envPresence: Record<string, boolean>;
+  database: {
+    configured: boolean;
+    localOnly: boolean;
+    host?: string;
+  };
+  commands: Record<string, boolean>;
+  playwright: {
+    managedBrowserLikelyAvailable: boolean;
+    localBrowserPath?: string;
+    ffmpegLikelyAvailable: boolean;
+    videoDisabled: boolean;
+  };
+};
+
+class HumanReviewRequired extends Error {
+  constructor(
+    message: string,
+    readonly category: HumanReviewCategory = "ambiguous_requirement",
+  ) {
+    super(message);
+  }
+}
 
 const baseUrl = process.env.PLAYWRIGHT_BASE_URL ?? "http://localhost:3000";
 const maxStepAttempts = 2;
+const maxReviewAttempts = 2;
 
 type CliOptions = {
   feature: string;
   planFile?: string;
+  runtime: AgentRuntime;
 };
 
 async function parseOptions(args: string[]): Promise<CliOptions> {
   let planFile: string | undefined;
+  let runtime: AgentRuntime = "codex-cli";
+
+  const runtimeEquals = args.find((arg) => arg.startsWith("--runtime="));
+  const runtimeIndex = args.indexOf("--runtime");
+  const runtimeValue = runtimeEquals
+    ? runtimeEquals.slice("--runtime=".length).trim()
+    : runtimeIndex === -1
+      ? undefined
+      : args[runtimeIndex + 1]?.trim();
+  if (runtimeValue) {
+    if (runtimeValue !== "codex-cli" && runtimeValue !== "claude-cli") {
+      throw new Error("--runtime must be codex-cli or claude-cli.");
+    }
+    runtime = runtimeValue;
+  }
+
   const planFileEquals = args.find((arg) => arg.startsWith("--plan-file="));
   if (planFileEquals) {
     planFile = planFileEquals.slice("--plan-file=".length).trim();
@@ -73,6 +155,7 @@ async function parseOptions(args: string[]): Promise<CliOptions> {
     return {
       feature: (await readFile(resolve(featureFile), "utf8")).trim(),
       planFile,
+      runtime,
     };
   }
 
@@ -85,6 +168,7 @@ async function parseOptions(args: string[]): Promise<CliOptions> {
     return {
       feature: (await readFile(resolve(featureFile), "utf8")).trim(),
       planFile,
+      runtime,
     };
   }
 
@@ -92,20 +176,22 @@ async function parseOptions(args: string[]): Promise<CliOptions> {
   if (inlineFeature) {
     const feature = inlineFeature.slice("--feature=".length).trim();
     if (feature) {
-      return { feature, planFile };
+      return { feature, planFile, runtime };
     }
   }
 
   const featureIndex = args.indexOf("--feature");
   if (featureIndex === -1 || !args[featureIndex + 1]?.trim()) {
     throw new Error(
-      'Usage: npm run loop -- --feature "Describe the feature to build" [--plan-file .ai-loop/runs/.../plan.json]',
+      'Usage: npm run loop -- --feature "Describe the feature to build" [--plan-file .ai-loop/runs/.../plan.json] [--runtime codex-cli|claude-cli]',
     );
   }
 
-  const stopAt = args.findIndex((arg, index) => index > featureIndex && arg.startsWith("--plan-file"));
+  const stopAt = args.findIndex(
+    (arg, index) => index > featureIndex && (arg.startsWith("--plan-file") || arg.startsWith("--runtime")),
+  );
   const featureArgs = stopAt === -1 ? args.slice(featureIndex + 1) : args.slice(featureIndex + 1, stopAt);
-  return { feature: featureArgs.join(" ").trim(), planFile };
+  return { feature: featureArgs.join(" ").trim(), planFile, runtime };
 }
 
 function command(name: string) {
@@ -124,12 +210,63 @@ function slug(value: string) {
     .slice(0, 48) || "feature";
 }
 
+const sensitiveEnvironmentKeys = [
+  "DATABASE_URL",
+  "GOOGLE_CLIENT_ID",
+  "GOOGLE_CLIENT_SECRET",
+  "GOOGLE_REFRESH_TOKEN",
+  "GITHUB_ID",
+  "GITHUB_SECRET",
+  "NEXTAUTH_SECRET",
+  "NEXTAUTH_URL",
+];
+
+function redactSecrets(text: string) {
+  let redacted = text;
+
+  for (const key of sensitiveEnvironmentKeys) {
+    redacted = redacted.replace(
+      new RegExp(`(${key}\\s*=\\s*)(?:"[^"\\r\\n]*"|'[^'\\r\\n]*'|[^\\s,;"'}\\\\r\\\\n]+)`, "gi"),
+      "$1[REDACTED]",
+    );
+    redacted = redacted.replace(
+      new RegExp(`("${key}"\\s*:\\s*)"[^"]*"`, "gi"),
+      '$1"[REDACTED]"',
+    );
+  }
+
+  redacted = redacted.replace(/postgres(?:ql)?:\/\/[^\s"'`<>\\]+/gi, "postgresql://[REDACTED]");
+  redacted = redacted.replace(/GOCSPX-[A-Za-z0-9_-]+/g, "[REDACTED_GOOGLE_SECRET]");
+  redacted = redacted.replace(/1\/\/[A-Za-z0-9_-]+/g, "[REDACTED_GOOGLE_REFRESH_TOKEN]");
+  return redacted;
+}
+
+function safeJsonLine(value: unknown) {
+  return redactSecrets(JSON.stringify(value));
+}
+
 async function appendEvent(context: RunContext, type: string, data: Record<string, unknown> = {}) {
   await appendFile(
     context.eventsFile,
-    `${JSON.stringify({ timestamp: new Date().toISOString(), type, ...data })}\n`,
+    `${safeJsonLine({ timestamp: new Date().toISOString(), type, ...data })}\n`,
     "utf8",
   );
+}
+
+function isForbiddenShellPattern(executable: string, args: string[]) {
+  const commandText = `${executable} ${args.join(" ")}`.toLowerCase();
+  if (!/(powershell|pwsh|cmd|bash|sh|cat|type|get-content|gc)/.test(commandText)) {
+    return false;
+  }
+
+  return [
+    ".env",
+    "get-content env:",
+    "printenv",
+    "set |",
+    "dir env:",
+    "ls env:",
+  ].some((pattern) => commandText.includes(pattern));
 }
 
 async function runProcess(
@@ -142,6 +279,12 @@ async function runProcess(
   input?: string,
 ) {
   const outputFile = join(context.runDirectory, `${label}.log`);
+  if (isForbiddenShellPattern(executable, args)) {
+    throw new HumanReviewRequired(
+      `Blocked unsafe command pattern for ${label}. Use the orchestrator's safe env/capability helpers instead.`,
+      "security_risk",
+    );
+  }
   await appendEvent(context, "command_started", { label, executable, args, cwd });
 
   const result = await new Promise<CommandResult>((resolvePromise, rejectPromise) => {
@@ -169,7 +312,7 @@ async function runProcess(
     }
 
     const capture = (chunk: Buffer) => {
-      const text = chunk.toString();
+      const text = redactSecrets(chunk.toString());
       output += text;
       for (const line of text.split(/\r?\n/)) {
         if (line.trim()) {
@@ -182,7 +325,7 @@ async function runProcess(
     child.stderr?.on("data", capture);
     child.on("error", rejectPromise);
     child.on("close", async (code) => {
-      await writeFile(outputFile, output, "utf8");
+      await writeFile(outputFile, redactSecrets(output), "utf8");
       resolvePromise({ command: `${executable} ${args.join(" ")}`, exitCode: code ?? 1, outputFile });
     });
   });
@@ -208,27 +351,157 @@ async function assertPreflight(context: RunContext) {
   if (status) {
     throw new HumanReviewRequired(
       "The repository is not clean. Commit, stash, or discard existing changes before starting a managed feature run.",
+      "ambiguous_requirement",
     );
   }
 
+  context.environmentReport = await verifyEnvironment(context);
+  await writeFile(
+    join(context.runDirectory, "environment.json"),
+    `${JSON.stringify(context.environmentReport, null, 2)}\n`,
+    "utf8",
+  );
+  await appendEvent(context, "environment_verified", { environment: context.environmentReport });
+  await waitForDevServer(context);
+}
+
+async function verifyEnvironment(context: RunContext): Promise<EnvironmentReport> {
   if (!existsSync(join(context.root, ".env"))) {
     throw new HumanReviewRequired(
       "Missing .env. Copy .env.example to .env and configure the local PostgreSQL URL before running the loop.",
+      "external_dependency",
     );
   }
 
   const envFile = await readFile(join(context.root, ".env"), "utf8");
+  const envPresence = Object.fromEntries(
+    sensitiveEnvironmentKeys.map((key) => [key, new RegExp(`^${key}=`, "m").test(envFile)]),
+  );
   const databaseUrl = envFile.match(/^DATABASE_URL=["']?([^"'\r\n]+)["']?/m)?.[1];
   if (!databaseUrl) {
-    throw new HumanReviewRequired("DATABASE_URL is missing from .env.");
+    throw new HumanReviewRequired("DATABASE_URL is missing from .env.", "external_dependency");
   }
-
   const parsedUrl = new URL(databaseUrl);
-  if (!new Set(["localhost", "127.0.0.1", "::1"]).has(parsedUrl.hostname)) {
-    throw new HumanReviewRequired("The first version only permits a local DATABASE_URL.");
+  const localOnly = new Set(["localhost", "127.0.0.1", "::1"]).has(parsedUrl.hostname);
+  if (!localOnly) {
+    throw new HumanReviewRequired("The loop only permits a local DATABASE_URL.", "security_risk");
   }
 
-  await waitForDevServer(context);
+  const commands: Record<string, boolean> = {};
+  for (const [label, executable, args] of [
+    ["node", "node", ["--version"]],
+    ["npm", command("npm"), ["--version"]],
+    ["npx", command("npx"), ["--version"]],
+    ["git", "git", ["--version"]],
+  ] as const) {
+    const result = await runProcess(context, `env-${label}`, executable, [...args]);
+    commands[label] = result.exitCode === 0;
+  }
+  const missingCommands = Object.entries(commands)
+    .filter(([, available]) => !available)
+    .map(([label]) => label);
+  if (missingCommands.length > 0) {
+    throw new HumanReviewRequired(
+      `Missing required local commands: ${missingCommands.join(", ")}.`,
+      "tooling_failure",
+    );
+  }
+
+  if (existsSync(join(context.root, "prisma", "migrations"))) {
+    const prismaStatus = await runProcess(
+      context,
+      "env-prisma-migrate-status",
+      command("npm"),
+      ["run", "db:migrate:status"],
+      context.root,
+      context.verificationEnvironment,
+    );
+    if (prismaStatus.exitCode !== 0) {
+      throw new HumanReviewRequired(
+        `Prisma/PostgreSQL preflight failed. See ${prismaStatus.outputFile}.`,
+        "external_dependency",
+      );
+    }
+  }
+
+  const localBrowserPath = findLocalChromium();
+  const ffmpegLikelyAvailable = findPlaywrightAsset("ffmpeg") !== undefined;
+  const managedBrowserLikelyAvailable =
+    findPlaywrightAsset("chromium") !== undefined || findPlaywrightAsset("chrome-headless-shell") !== undefined;
+  const videoDisabled = !ffmpegLikelyAvailable;
+
+  context.verificationEnvironment = {
+    ...process.env,
+    PLAYWRIGHT_BASE_URL: baseUrl,
+    ...(localBrowserPath ? { PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH: localBrowserPath } : {}),
+    ...(videoDisabled ? { PLAYWRIGHT_DISABLE_VIDEO: "1" } : {}),
+  };
+
+  if (!managedBrowserLikelyAvailable && !localBrowserPath) {
+    throw new HumanReviewRequired(
+      "No Playwright-managed Chromium or local Chrome/Edge executable was found.",
+      "tooling_failure",
+    );
+  }
+
+  return {
+    baseUrl,
+    envPresence,
+    database: {
+      configured: true,
+      localOnly,
+      host: parsedUrl.hostname,
+    },
+    commands,
+    playwright: {
+      managedBrowserLikelyAvailable,
+      localBrowserPath,
+      ffmpegLikelyAvailable,
+      videoDisabled,
+    },
+  };
+}
+
+function findLocalChromium() {
+  const candidates = [
+    "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe",
+    "C:\\Program Files (x86)\\Google\\Chrome\\Application\\chrome.exe",
+    join(process.env.LOCALAPPDATA ?? "", "Google", "Chrome", "Application", "chrome.exe"),
+    "C:\\Program Files\\Microsoft\\Edge\\Application\\msedge.exe",
+    "C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe",
+  ];
+
+  return candidates.find((candidate) => candidate && existsSync(candidate));
+}
+
+function findPlaywrightAsset(assetName: string) {
+  const root = join(process.env.LOCALAPPDATA ?? "", "ms-playwright");
+  if (!root || !existsSync(root)) {
+    return undefined;
+  }
+
+  const stack = [root];
+  while (stack.length > 0) {
+    const current = stack.pop();
+    if (!current) {
+      continue;
+    }
+    try {
+      for (const entry of readdirSync(current, { withFileTypes: true })) {
+        const next = join(current, entry.name);
+        if (entry.name.toLowerCase().includes(assetName.toLowerCase())) {
+          return next;
+        }
+        if (entry.isDirectory()) {
+          stack.push(next);
+        }
+      }
+    } catch {
+      // Best-effort capability detection only.
+    }
+  }
+
+  return undefined;
 }
 
 async function waitForDevServer(context: RunContext) {
@@ -265,7 +538,14 @@ Treat scripts/loop.ts, docs/orchestrator-design.md, docs/agent-runtime-contract.
 
 For OAuth registration/login requests, the plan must include feature-specific steps for the Customer data model, OAuth provider/session integration, registration and login user flows, home/logout UI, and Playwright coverage.
 
-Create a small, dependency-aware feature plan with concrete success criteria that mention the feature's domain objects and user-visible behavior. Every acceptance criterion must be objectively verifiable. Mark mayChangeDatabase true only if the step needs a Prisma schema or migration change. Do not include commits, pushes, deployments, destructive resets, production actions, or secret changes.`;
+Create a small, dependency-aware feature plan with concrete success criteria that mention the feature's domain objects and user-visible behavior. Every acceptance criterion must be objectively verifiable. Mark mayChangeDatabase true only if the step needs a Prisma schema or migration change.
+
+Also create:
+- acceptanceContract: one entry per objectively testable criterion, with required evidence.
+- testContract: explicit tests/evidence planned before implementation; do not accept "page exists" as proof of a full flow.
+- truthTable: user/system scenarios covering success, failure, missing-data, and edge cases.
+
+If the feature touches the database, make that explicit in mayChangeDatabase. The orchestrator holds a global DB lock for DB-touching feature runs; do not plan parallel DB work. Do not include commits, pushes, deployments, destructive resets, production actions, or secret changes.`;
 }
 
 function implementationPrompt(context: RunContext, step: PlanStep, previousFailure?: string) {
@@ -287,7 +567,11 @@ Instructions: ${step.instructions}
 Success criteria:
 ${step.successCriteria.map((criterion) => `- ${criterion}`).join("\n")}
 
+Acceptance contract:
+${contextPlanContractText(context)}
+
 Work directly in the current repository. Make the smallest complete change, add focused tests, and preserve existing behavior. Do not commit, push, deploy, change secrets, run prisma migrate reset, use db push, or use destructive database operations. If a schema change is necessary, create a named Prisma migration for the local PostgreSQL database and verify it. The app is already running at ${baseUrl}; add Playwright coverage for user-visible behavior.
+Use Windows-safe commands: npm.cmd/npx.cmd, PowerShell -LiteralPath for bracketed paths, and never dump .env or environment variables. Use presence checks only.
 ${previousFailure ? `\nThe previous verification failed. Fix these concrete failures before reporting completion:\n${previousFailure}` : ""}
 
 Return only JSON matching the supplied schema. Set status to completed only after the assigned step's success criteria are actually satisfied. Set needsHumanReview to true if requirements are ambiguous, risky, or cannot be verified.`;
@@ -302,10 +586,66 @@ ${context.feature}
 Acceptance criteria:
 ${plan.acceptanceCriteria.map((criterion) => `- ${criterion}`).join("\n")}
 
+Acceptance contract:
+${plan.acceptanceContract
+  .map(
+    (contract) =>
+      `- ${contract.id}: ${contract.criterion}; required evidence: ${contract.requiredEvidence.join("; ")}`,
+  )
+  .join("\n")}
+
+Test contract:
+${plan.testContract
+  .map((test) => `- ${test.criterionId}: ${test.testName} (${test.testType}) proves ${test.proves.join("; ")}`)
+  .join("\n")}
+
+Truth table:
+${plan.truthTable
+  .map((row) => `- ${row.scenario}: given ${row.given}; when ${row.when}; then ${row.then}`)
+  .join("\n")}
+
 Verification evidence files:
 ${verification.map((result) => `- ${result.outputFile} (exit ${result.exitCode})`).join("\n")}
 
-Approve only if every criterion is evidenced and the change is safe. Require human review for ambiguity, untested behavior, unsafe migrations, missing evidence, or security concerns. Return only JSON matching the supplied schema.`;
+Approve only if every acceptanceContract item has code evidence, test evidence, and verification evidence. Return an evidenceMatrix. If rejecting, set status needs_changes unless the issue truly requires a human decision. Use humanReviewCategory:
+- reviewer_rejected_evidence for missing/fixable evidence or test gaps.
+- ambiguous_requirement for unclear product intent.
+- security_risk for secret leakage or unsafe auth/security behavior.
+- destructive_db_change for risky DB operations.
+- external_dependency for unavailable third-party/manual setup.
+- tooling_failure for local tool failures.
+Require human review only for ambiguity, unfixable external dependency, unsafe migrations, security concerns, or exhausted recovery. Return only JSON matching the supplied schema.`;
+}
+
+function recoveryPrompt(context: RunContext, plan: FeaturePlan, review: AgentResult) {
+  return `You are the recovery implementer in a local feature-delivery loop. The reviewer rejected the feature, but the issue appears fixable without human clarification.
+
+Original feature request:
+${context.feature}
+
+Acceptance contract:
+${plan.acceptanceContract
+  .map(
+    (contract) =>
+      `- ${contract.id}: ${contract.criterion}; required evidence: ${contract.requiredEvidence.join("; ")}`,
+  )
+  .join("\n")}
+
+Reviewer summary:
+${review.summary}
+
+Missing evidence:
+${(review.missingEvidence ?? []).map((item) => `- ${item.criterion}: ${item.gap}`).join("\n") || "- none provided"}
+
+Recovery hints:
+${(review.recoveryHints ?? []).map((hint) => `- ${hint}`).join("\n") || "- infer the smallest safe fix from the reviewer summary"}
+
+Read AGENTS.md and relevant code. Make the smallest safe code/test change that closes the review gap. Do not change secrets, dump .env, commit, push, deploy, run destructive DB commands, or broaden scope. Return only JSON matching the supplied schema.`;
+}
+
+function contextPlanContractText(context: RunContext) {
+  const planPath = join(context.runDirectory, "plan.json");
+  return `Read ${planPath}; implement only evidence needed for the assigned step and keep the global acceptance/test contract satisfied.`;
 }
 
 async function invokeAgent(
@@ -316,18 +656,7 @@ async function invokeAgent(
   schema: string,
 ) {
   const outputFile = join(context.runDirectory, `${role}.json`);
-  const result = await runProcess(context, role, command("codex"), [
-    "exec",
-    "--json",
-    "--sandbox",
-    sandbox,
-    "--cd",
-    context.root,
-    "--output-schema",
-    schema,
-    "--output-last-message",
-    outputFile,
-  ], context.root, process.env, prompt);
+  const result = await runAgentAdapter(context, role, sandbox, prompt, schema, outputFile);
 
   if (result.exitCode !== 0 || !existsSync(outputFile)) {
     throw new HumanReviewRequired(`The ${role} agent did not complete. See ${result.outputFile}.`);
@@ -343,6 +672,43 @@ async function invokeAgent(
   } catch {
     throw new HumanReviewRequired(`${role} returned invalid structured output. See ${outputFile}.`);
   }
+}
+
+async function runAgentAdapter(
+  context: RunContext,
+  role: string,
+  sandbox: "read-only" | "workspace-write",
+  prompt: string,
+  schema: string,
+  outputFile: string,
+) {
+  if (context.runtime === "claude-cli") {
+    throw new HumanReviewRequired(
+      "The shared adapter contract is in place, but claude-cli invocation is not configured yet. Configure the Claude Code CLI command before using --runtime claude-cli.",
+      "tooling_failure",
+    );
+  }
+
+  return runProcess(
+    context,
+    role,
+    command("codex"),
+    [
+      "exec",
+      "--json",
+      "--sandbox",
+      sandbox,
+      "--cd",
+      context.root,
+      "--output-schema",
+      schema,
+      "--output-last-message",
+      outputFile,
+    ],
+    context.root,
+    context.verificationEnvironment,
+    prompt,
+  );
 }
 
 const commonFeatureWords = new Set([
@@ -386,15 +752,69 @@ function featureKeywords(feature: string) {
     .slice(0, 12);
 }
 
+function normalizePlan(plan: FeaturePlan) {
+  const normalized = plan as FeaturePlan;
+
+  if (!normalized.acceptanceContract?.length) {
+    normalized.acceptanceContract = normalized.acceptanceCriteria.map((criterion, index) => ({
+      id: `criterion-${index + 1}`,
+      criterion,
+      requiredEvidence: [criterion],
+      acceptableTestTypes: ["e2e"],
+    }));
+  }
+
+  if (!normalized.testContract?.length) {
+    normalized.testContract = normalized.acceptanceContract.map((contract) => ({
+      criterionId: contract.id,
+      testName: `Evidence for ${contract.id}`,
+      testType: contract.acceptableTestTypes[0] ?? "e2e",
+      proves: contract.requiredEvidence,
+    }));
+  }
+
+  if (!normalized.truthTable?.length) {
+    normalized.truthTable = normalized.acceptanceCriteria.map((criterion) => ({
+      scenario: criterion,
+      given: "The feature preconditions are met",
+      when: "The user exercises the feature",
+      then: criterion,
+    }));
+  }
+
+  return normalized;
+}
+
 function validatePlan(plan: FeaturePlan, feature: string) {
+  if (plan.acceptanceContract.length < plan.acceptanceCriteria.length) {
+    throw new HumanReviewRequired(
+      "The plan did not create enough acceptance contract entries for the acceptance criteria.",
+      "reviewer_rejected_evidence",
+    );
+  }
+
+  const contractIds = new Set(plan.acceptanceContract.map((contract) => contract.id));
+  const testsWithoutContract = plan.testContract.filter((test) => !contractIds.has(test.criterionId));
+  if (testsWithoutContract.length > 0) {
+    throw new HumanReviewRequired(
+      `The test contract references unknown criteria: ${testsWithoutContract
+        .map((test) => test.criterionId)
+        .join(", ")}.`,
+      "reviewer_rejected_evidence",
+    );
+  }
+
   const ids = new Set(plan.steps.map((step) => step.id));
   for (const step of plan.steps) {
     if (metaPlanStepIds.has(step.id)) {
-      throw new HumanReviewRequired(`The planner returned a loop meta-plan instead of a feature implementation plan at step ${step.id}.`);
+      throw new HumanReviewRequired(
+        `The planner returned a loop meta-plan instead of a feature implementation plan at step ${step.id}.`,
+        "ambiguous_requirement",
+      );
     }
 
     if (step.dependsOn.includes(step.id) || step.dependsOn.some((dependency) => !ids.has(dependency))) {
-      throw new HumanReviewRequired(`The plan has invalid dependencies for step ${step.id}.`);
+      throw new HumanReviewRequired(`The plan has invalid dependencies for step ${step.id}.`, "ambiguous_requirement");
     }
   }
 
@@ -404,8 +824,17 @@ function validatePlan(plan: FeaturePlan, feature: string) {
   if (keywords.length >= 3 && matches.length < 3) {
     throw new HumanReviewRequired(
       `The planner returned a plan that is not specific to the feature. Matched keywords: ${matches.join(", ") || "none"}.`,
+      "ambiguous_requirement",
     );
   }
+}
+
+function planTouchesDatabase(plan: FeaturePlan) {
+  const planText = JSON.stringify(plan).toLowerCase();
+  return (
+    plan.steps.some((step) => step.mayChangeDatabase) ||
+    /\b(database|postgres|postgresql|prisma|migration|schema|table|model|seed|backfill|sql)\b/.test(planText)
+  );
 }
 
 async function verify(context: RunContext, label: string) {
@@ -428,8 +857,8 @@ async function verify(context: RunContext, label: string) {
   const results: CommandResult[] = [];
   for (const [checkLabel, executable, args] of checks) {
     const environment = checkLabel.endsWith("-playwright")
-      ? { ...process.env, AI_LOOP_ARTIFACT_DIR: join(context.runDirectory, "evidence", "playwright") }
-      : process.env;
+      ? { ...context.verificationEnvironment, AI_LOOP_ARTIFACT_DIR: join(context.runDirectory, "evidence", "playwright") }
+      : context.verificationEnvironment;
     const result = await runProcess(context, checkLabel, executable, args, context.root, environment);
     results.push(result);
     if (result.exitCode !== 0) {
@@ -503,6 +932,73 @@ async function commit(context: RunContext) {
   }
 }
 
+function isAutomaticRecoveryAllowed(review: AgentResult) {
+  const category = review.humanReviewCategory ?? "reviewer_rejected_evidence";
+  return category === "reviewer_rejected_evidence" || category === "tooling_failure";
+}
+
+async function redactRunArtifacts(context: RunContext) {
+  if (!existsSync(context.runDirectory)) {
+    return;
+  }
+
+  const files = await listTextArtifacts(context.runDirectory);
+  for (const file of files) {
+    const original = await readFile(file, "utf8");
+    const redacted = redactSecrets(original);
+    if (redacted !== original) {
+      await writeFile(file, redacted, "utf8");
+    }
+  }
+
+  const leaked = [];
+  for (const file of files) {
+    const text = await readFile(file, "utf8");
+    if (hasUnredactedSecretPattern(text)) {
+      leaked.push(file);
+    }
+  }
+
+  if (leaked.length > 0) {
+    await appendEvent(context, "secret_scan_failed", { files: leaked });
+    throw new HumanReviewRequired(
+      `Secret scan found possible unredacted sensitive data in run artifacts: ${leaked.join(", ")}`,
+      "security_risk",
+    );
+  }
+
+  await appendEvent(context, "secret_scan_passed");
+}
+
+async function listTextArtifacts(directory: string): Promise<string[]> {
+  const output: string[] = [];
+  const entries = await readdir(directory, { withFileTypes: true });
+  for (const entry of entries) {
+    const fullPath = join(directory, entry.name);
+    if (entry.isDirectory()) {
+      output.push(...(await listTextArtifacts(fullPath)));
+      continue;
+    }
+
+    if (/\.(jsonl|json|log|md|txt)$/i.test(entry.name)) {
+      output.push(fullPath);
+    }
+  }
+  return output;
+}
+
+function hasUnredactedSecretPattern(text: string) {
+  const unredactedEnvAssignment = sensitiveEnvironmentKeys.some((key) =>
+    new RegExp(`${key}\\s*=\\s*(?!\\[REDACTED\\])\\S+`, "i").test(text),
+  );
+  return (
+    unredactedEnvAssignment ||
+    /postgres(?:ql)?:\/\/(?!\[REDACTED\])[^\\s"'`<>\\]+/i.test(text) ||
+    /GOCSPX-[A-Za-z0-9_-]+/.test(text) ||
+    /1\/\/[A-Za-z0-9_-]+/.test(text)
+  );
+}
+
 async function writeResult(context: RunContext, status: RunStatus, detail: string) {
   await writeFile(
     join(context.runDirectory, "result.json"),
@@ -514,7 +1010,15 @@ async function writeResult(context: RunContext, status: RunStatus, detail: strin
 
 async function main() {
   const root = resolve(process.cwd());
-  const { feature, planFile } = await parseOptions(process.argv.slice(2));
+  let options: CliOptions;
+  try {
+    options = await parseOptions(process.argv.slice(2));
+  } catch (error) {
+    process.stderr.write(`${error instanceof Error ? error.message : "Invalid loop arguments"}\n`);
+    process.exitCode = 1;
+    return;
+  }
+  const { feature, planFile, runtime } = options;
   const id = runId();
   const runDirectory = join(root, ".ai-loop", "runs", id);
   await mkdir(runDirectory, { recursive: true });
@@ -526,10 +1030,12 @@ async function main() {
     feature,
     baseRevision: "",
     branch: "",
+    runtime,
+    verificationEnvironment: { ...process.env, PLAYWRIGHT_BASE_URL: baseUrl },
   };
 
   await writeFile(join(runDirectory, "feature.md"), `# Feature Request\n\n${feature}\n`, "utf8");
-  await appendEvent(context, "run_started", { feature, baseUrl });
+  await appendEvent(context, "run_started", { feature, baseUrl, runtime, version: "v2" });
 
   try {
     context.baseRevision = await gitOutput(context, "base-revision", ["rev-parse", "HEAD"]);
@@ -543,12 +1049,18 @@ async function main() {
 
     const planSchema = join(context.root, "scripts", "schemas", "plan.schema.json");
     const resultSchema = join(context.root, "scripts", "schemas", "agent-result.schema.json");
-    const plan = planFile
+    const plan = normalizePlan(planFile
       ? (JSON.parse(await readFile(resolve(planFile), "utf8")) as FeaturePlan)
-      : ((await invokeAgent(context, "plan", "read-only", planPrompt(feature), planSchema)) as FeaturePlan);
+      : ((await invokeAgent(context, "plan", "read-only", planPrompt(feature), planSchema)) as FeaturePlan));
     validatePlan(plan, feature);
     await writeFile(join(context.runDirectory, "plan.json"), `${JSON.stringify(plan, null, 2)}\n`, "utf8");
     await appendEvent(context, "plan_accepted", { plan, source: planFile ? resolve(planFile) : "planner" });
+    if (planTouchesDatabase(plan)) {
+      await appendEvent(context, "lock_acquired", {
+        lock: "db:global",
+        reason: "Plan may touch database/schema/runtime DB state. DB-touching features must not run in parallel.",
+      });
+    }
 
     const completed = new Set<string>();
     const evidence: CommandResult[] = [];
@@ -567,18 +1079,76 @@ async function main() {
       throw new HumanReviewRequired(`Final build failed. See ${build.outputFile}.`);
     }
 
-    const review = (await invokeAgent(context, "review", "read-only", reviewPrompt(context, plan, evidence), resultSchema)) as AgentResult;
-    if (review.needsHumanReview || review.status !== "completed") {
-      throw new HumanReviewRequired(`Reviewer did not approve the feature: ${review.summary}`);
+    let review: AgentResult | undefined;
+    for (let reviewAttempt = 1; reviewAttempt <= maxReviewAttempts; reviewAttempt += 1) {
+      review = (await invokeAgent(
+        context,
+        `review-${reviewAttempt}`,
+        "read-only",
+        reviewPrompt(context, plan, evidence),
+        resultSchema,
+      )) as AgentResult;
+
+      if (!review.needsHumanReview && review.status === "completed") {
+        break;
+      }
+
+      await appendEvent(context, "review_rejected", {
+        attempt: reviewAttempt,
+        category: review.humanReviewCategory ?? "reviewer_rejected_evidence",
+        summary: review.summary,
+        missingEvidence: review.missingEvidence ?? [],
+      });
+
+      if (review.needsHumanReview || !isAutomaticRecoveryAllowed(review) || reviewAttempt === maxReviewAttempts) {
+        throw new HumanReviewRequired(
+          `Reviewer did not approve the feature: ${review.summary}`,
+          review.humanReviewCategory ?? "reviewer_rejected_evidence",
+        );
+      }
+
+      const recovery = (await invokeAgent(
+        context,
+        `recovery-${reviewAttempt}`,
+        "workspace-write",
+        recoveryPrompt(context, plan, review),
+        resultSchema,
+      )) as AgentResult;
+      if (recovery.needsHumanReview || recovery.status === "blocked") {
+        throw new HumanReviewRequired(
+          `Recovery requested human review: ${recovery.summary}`,
+          recovery.humanReviewCategory ?? "reviewer_rejected_evidence",
+        );
+      }
+
+      const recoveryVerification = await verify(context, `recovery-${reviewAttempt}`);
+      evidence.push(...recoveryVerification);
+      const recoveryBuild = await runProcess(context, `recovery-${reviewAttempt}-build`, command("npm"), ["run", "build"]);
+      evidence.push(recoveryBuild);
+      if (failedChecks(recoveryVerification).length > 0 || recoveryBuild.exitCode !== 0) {
+        throw new HumanReviewRequired(
+          `Recovery verification failed. Review logs in ${context.runDirectory}.`,
+          "reviewer_rejected_evidence",
+        );
+      }
     }
 
     await commit(context);
+    await redactRunArtifacts(context);
     await writeResult(context, "completed", "Feature verified and committed on the feature branch.");
     process.stdout.write(`Completed. Audit trail: ${context.runDirectory}\n`);
   } catch (error) {
     const detail = error instanceof Error ? error.message : "Unexpected failure";
     const status: RunStatus = error instanceof HumanReviewRequired ? "needs_human_review" : "failed";
-    await writeResult(context, status, detail);
+    let finalDetail = detail;
+    try {
+      await redactRunArtifacts(context);
+    } catch (redactionError) {
+      finalDetail = `${detail}\nArtifact redaction/security scan also failed: ${
+        redactionError instanceof Error ? redactionError.message : "unknown redaction failure"
+      }`;
+    }
+    await writeResult(context, status, finalDetail);
     process.stderr.write(`${status}: ${detail}\nAudit trail: ${context.runDirectory}\n`);
     process.exitCode = status === "needs_human_review" ? 2 : 1;
   }
