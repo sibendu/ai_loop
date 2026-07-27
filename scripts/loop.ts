@@ -106,9 +106,16 @@ async function runProcess(
           cwd,
           env: environment,
           shell: false,
+          stdio: ["ignore", "pipe", "pipe"],
           windowsHide: true,
         })
-      : spawn(executable, args, { cwd, env: environment, shell: false, windowsHide: true });
+      : spawn(executable, args, {
+          cwd,
+          env: environment,
+          shell: false,
+          stdio: ["ignore", "pipe", "pipe"],
+          windowsHide: true,
+        });
     let output = "";
 
     const capture = (chunk: Buffer) => {
@@ -392,7 +399,7 @@ async function main() {
     context.baseRevision = await gitOutput(context, "base-revision", ["rev-parse", "HEAD"]);
     await assertPreflight(context);
 
-    context.branch = `ai-loop/${slug(feature)}-${id.slice(0, 10)}`;
+    context.branch = `ai-loop/${slug(feature)}-${id.slice(0, 19)}`;
     const branch = await git(context, "create-branch", ["switch", "-c", context.branch]);
     if (branch.exitCode !== 0) {
       throw new HumanReviewRequired(`Could not create feature branch ${context.branch}. See ${branch.outputFile}.`);
