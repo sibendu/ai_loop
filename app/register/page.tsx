@@ -1,7 +1,7 @@
 import Link from "next/link";
 
 import { AuthProviderForm } from "@/app/auth-provider-form";
-import { missingCustomerMessage } from "@/lib/auth";
+import { missingCustomerMessage } from "@/lib/auth-constants";
 
 type RegisterPageProps = {
   searchParams: Promise<{ message?: string }>;

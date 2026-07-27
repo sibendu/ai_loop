@@ -1,7 +1,7 @@
 import { cookies } from "next/headers";
 import { NextResponse } from "next/server";
 
-import { authIntentCookieName } from "@/lib/auth";
+import { authIntentCookieName } from "@/lib/auth-constants";
 
 const sessionCookieNames = [
   "next-auth.session-token",

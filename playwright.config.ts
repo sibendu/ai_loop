@@ -1,6 +1,10 @@
 import { defineConfig, devices } from "@playwright/test";
 
 const artifactDirectory = process.env.AI_LOOP_ARTIFACT_DIR ?? ".ai-loop/playwright";
+const chromiumExecutablePath = process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH;
+const videoMode = process.env.PLAYWRIGHT_DISABLE_VIDEO
+  ? "off"
+  : "retain-on-failure";
 
 export default defineConfig({
   testDir: "./tests/e2e",
@@ -11,12 +15,17 @@ export default defineConfig({
     baseURL: process.env.PLAYWRIGHT_BASE_URL ?? "http://localhost:3000",
     trace: "retain-on-failure",
     screenshot: "only-on-failure",
-    video: "retain-on-failure",
+    video: videoMode,
   },
   projects: [
     {
       name: "chromium",
-      use: { ...devices["Desktop Chrome"] },
+      use: {
+        ...devices["Desktop Chrome"],
+        ...(chromiumExecutablePath
+          ? { launchOptions: { executablePath: chromiumExecutablePath } }
+          : {}),
+      },
     },
   ],
 });

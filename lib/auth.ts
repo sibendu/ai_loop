@@ -4,11 +4,8 @@ import type { Account, NextAuthOptions, Profile } from "next-auth";
 import GitHubProvider from "next-auth/providers/github";
 import GoogleProvider from "next-auth/providers/google";
 
+import { missingCustomerMessage } from "@/lib/auth-constants";
 import { prisma } from "@/lib/prisma";
-
-export const authIntentCookieName = "auth_intent";
-export const missingCustomerMessage =
-  "No registration was found for that account. Please register first.";
 
 type AuthIntent = "login" | "register";
 

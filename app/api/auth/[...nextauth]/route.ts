@@ -1,7 +1,8 @@
 import NextAuth from "next-auth";
 import { cookies } from "next/headers";
 
-import { authIntentCookieName, buildAuthOptions } from "@/lib/auth";
+import { authIntentCookieName } from "@/lib/auth-constants";
+import { buildAuthOptions } from "@/lib/auth";
 
 async function handler(
   req: Request,

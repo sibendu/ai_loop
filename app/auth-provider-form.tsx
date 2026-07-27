@@ -1,5 +1,3 @@
-import { startOAuthFlow } from "@/app/auth-actions";
-
 type AuthProviderFormProps = {
   intent: "login" | "register";
 };
@@ -13,7 +11,7 @@ export function AuthProviderForm({ intent }: AuthProviderFormProps) {
   return (
     <div className="flex w-full flex-col gap-3">
       {providerOptions.map((provider) => (
-        <form action={startOAuthFlow} key={provider.id}>
+        <form action="/auth/start" key={provider.id} method="post">
           <input type="hidden" name="intent" value={intent} />
           <input type="hidden" name="provider" value={provider.id} />
           <button
