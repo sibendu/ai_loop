@@ -207,6 +207,8 @@ ${feature}
 
 Return only final JSON matching the supplied schema.
 
+The requested app feature above is the concrete feature request. It is present and complete enough to plan. Do not say the feature request is missing. Do not add a clarify-feature step. If provider-console callback URLs or live OAuth secrets cannot be verified during planning, assume conventional local Next.js OAuth callback routes and make that a verifiable implementation note instead of blocking the plan.
+
 The plan must be an implementation plan for the requested application feature itself. Do not return a plan for inspecting the repository, clarifying the feature, starting the loop, planning the feature, implementing generic steps, verifying generically, hardening the orchestrator, or committing. The orchestrator has already handled run setup.
 
 Treat scripts/loop.ts, docs/orchestrator-design.md, docs/agent-runtime-contract.md, schemas, and .ai-loop artifacts as policy/runtime context only, not as feature targets. Focus on app/, prisma/, tests/e2e/, package.json, and relevant Next.js docs under node_modules/next/dist/docs/.
