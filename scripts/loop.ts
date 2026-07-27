@@ -47,21 +47,65 @@ class HumanReviewRequired extends Error {}
 const baseUrl = process.env.PLAYWRIGHT_BASE_URL ?? "http://localhost:3000";
 const maxStepAttempts = 2;
 
-function parseFeature(args: string[]) {
+type CliOptions = {
+  feature: string;
+  planFile?: string;
+};
+
+async function parseOptions(args: string[]): Promise<CliOptions> {
+  let planFile: string | undefined;
+  const planFileEquals = args.find((arg) => arg.startsWith("--plan-file="));
+  if (planFileEquals) {
+    planFile = planFileEquals.slice("--plan-file=".length).trim();
+  } else {
+    const planFileIndex = args.indexOf("--plan-file");
+    if (planFileIndex !== -1) {
+      planFile = args[planFileIndex + 1]?.trim();
+    }
+  }
+
+  const featureFileEquals = args.find((arg) => arg.startsWith("--feature-file="));
+  if (featureFileEquals) {
+    const featureFile = featureFileEquals.slice("--feature-file=".length).trim();
+    if (!featureFile) {
+      throw new Error("--feature-file requires a path.");
+    }
+    return {
+      feature: (await readFile(resolve(featureFile), "utf8")).trim(),
+      planFile,
+    };
+  }
+
+  const featureFileIndex = args.indexOf("--feature-file");
+  if (featureFileIndex !== -1) {
+    const featureFile = args[featureFileIndex + 1]?.trim();
+    if (!featureFile) {
+      throw new Error("--feature-file requires a path.");
+    }
+    return {
+      feature: (await readFile(resolve(featureFile), "utf8")).trim(),
+      planFile,
+    };
+  }
+
   const inlineFeature = args.find((arg) => arg.startsWith("--feature="));
   if (inlineFeature) {
     const feature = inlineFeature.slice("--feature=".length).trim();
     if (feature) {
-      return feature;
+      return { feature, planFile };
     }
   }
 
   const featureIndex = args.indexOf("--feature");
   if (featureIndex === -1 || !args[featureIndex + 1]?.trim()) {
-    throw new Error('Usage: npm run loop -- --feature "Describe the feature to build"');
+    throw new Error(
+      'Usage: npm run loop -- --feature "Describe the feature to build" [--plan-file .ai-loop/runs/.../plan.json]',
+    );
   }
 
-  return args.slice(featureIndex + 1).join(" ").trim();
+  const stopAt = args.findIndex((arg, index) => index > featureIndex && arg.startsWith("--plan-file"));
+  const featureArgs = stopAt === -1 ? args.slice(featureIndex + 1) : args.slice(featureIndex + 1, stopAt);
+  return { feature: featureArgs.join(" ").trim(), planFile };
 }
 
 function command(name: string) {
@@ -442,7 +486,7 @@ async function writeResult(context: RunContext, status: RunStatus, detail: strin
 
 async function main() {
   const root = resolve(process.cwd());
-  const feature = parseFeature(process.argv.slice(2));
+  const { feature, planFile } = await parseOptions(process.argv.slice(2));
   const id = runId();
   const runDirectory = join(root, ".ai-loop", "runs", id);
   await mkdir(runDirectory, { recursive: true });
@@ -471,10 +515,12 @@ async function main() {
 
     const planSchema = join(context.root, "scripts", "schemas", "plan.schema.json");
     const resultSchema = join(context.root, "scripts", "schemas", "agent-result.schema.json");
-    const plan = (await invokeAgent(context, "plan", "read-only", planPrompt(feature), planSchema)) as FeaturePlan;
+    const plan = planFile
+      ? (JSON.parse(await readFile(resolve(planFile), "utf8")) as FeaturePlan)
+      : ((await invokeAgent(context, "plan", "read-only", planPrompt(feature), planSchema)) as FeaturePlan);
     validatePlan(plan, feature);
     await writeFile(join(context.runDirectory, "plan.json"), `${JSON.stringify(plan, null, 2)}\n`, "utf8");
-    await appendEvent(context, "plan_accepted", { plan });
+    await appendEvent(context, "plan_accepted", { plan, source: planFile ? resolve(planFile) : "planner" });
 
     const completed = new Set<string>();
     const evidence: CommandResult[] = [];
