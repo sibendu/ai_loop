@@ -48,12 +48,20 @@ const baseUrl = process.env.PLAYWRIGHT_BASE_URL ?? "http://localhost:3000";
 const maxStepAttempts = 2;
 
 function parseFeature(args: string[]) {
+  const inlineFeature = args.find((arg) => arg.startsWith("--feature="));
+  if (inlineFeature) {
+    const feature = inlineFeature.slice("--feature=".length).trim();
+    if (feature) {
+      return feature;
+    }
+  }
+
   const featureIndex = args.indexOf("--feature");
   if (featureIndex === -1 || !args[featureIndex + 1]?.trim()) {
     throw new Error('Usage: npm run loop -- --feature "Describe the feature to build"');
   }
 
-  return args[featureIndex + 1].trim();
+  return args.slice(featureIndex + 1).join(" ").trim();
 }
 
 function command(name: string) {
@@ -92,7 +100,15 @@ async function runProcess(
   await appendEvent(context, "command_started", { label, executable, args, cwd });
 
   const result = await new Promise<CommandResult>((resolvePromise, rejectPromise) => {
-    const child = spawn(executable, args, { cwd, env: environment, shell: false, windowsHide: true });
+    const runsThroughCmd = process.platform === "win32" && /\.(cmd|bat)$/i.test(executable);
+    const child = runsThroughCmd
+      ? spawn(process.env.ComSpec ?? "cmd.exe", ["/d", "/s", "/c", executable, ...args], {
+          cwd,
+          env: environment,
+          shell: false,
+          windowsHide: true,
+        })
+      : spawn(executable, args, { cwd, env: environment, shell: false, windowsHide: true });
     let output = "";
 
     const capture = (chunk: Buffer) => {
