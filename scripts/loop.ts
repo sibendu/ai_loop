@@ -263,7 +263,15 @@ Create a small, dependency-aware feature plan with concrete success criteria tha
 }
 
 function implementationPrompt(context: RunContext, step: PlanStep, previousFailure?: string) {
-  return `You are the implementer in a local feature-delivery loop. Read AGENTS.md, CLAUDE.md, docs/orchestrator-design.md, and the feature plan at ${join(context.runDirectory, "plan.json")}.
+  const changeExpectation = requiresRepositoryChange(step)
+    ? "This assigned step is expected to change repository files. Do not return completed after only reading files or restating the plan."
+    : "This assigned step may be read-only if the listed success criteria are fully evidenced.";
+
+  return `You are the implementer in a local feature-delivery loop. Your job is to IMPLEMENT the assigned step, not merely summarize it.
+
+First read AGENTS.md, CLAUDE.md, docs/orchestrator-design.md, and the feature plan at ${join(context.runDirectory, "plan.json")}. Then complete the assigned step below.
+
+${changeExpectation}
 
 Original feature request:
 ${context.feature}
@@ -276,7 +284,7 @@ ${step.successCriteria.map((criterion) => `- ${criterion}`).join("\n")}
 Work directly in the current repository. Make the smallest complete change, add focused tests, and preserve existing behavior. Do not commit, push, deploy, change secrets, run prisma migrate reset, use db push, or use destructive database operations. If a schema change is necessary, create a named Prisma migration for the local PostgreSQL database and verify it. The app is already running at ${baseUrl}; add Playwright coverage for user-visible behavior.
 ${previousFailure ? `\nThe previous verification failed. Fix these concrete failures before reporting completion:\n${previousFailure}` : ""}
 
-Return only JSON matching the supplied schema. Set needsHumanReview to true if requirements are ambiguous, risky, or cannot be verified.`;
+Return only JSON matching the supplied schema. Set status to completed only after the assigned step's success criteria are actually satisfied. Set needsHumanReview to true if requirements are ambiguous, risky, or cannot be verified.`;
 }
 
 function reviewPrompt(context: RunContext, plan: FeaturePlan, verification: CommandResult[]) {
