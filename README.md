@@ -1,3 +1,28 @@
+# Cooperative Feature Loop
+
+This project contains a local, Codex-driven feature-delivery loop. It plans a feature, implements verified steps on a dedicated branch, runs Prisma and Playwright checks against a manually started development server, records an audit trail, and commits only after independent review.
+
+## Local Setup
+
+1. Copy `.env.example` to `.env` and set the local PostgreSQL `DATABASE_URL`.
+2. Install the Playwright browser once: `npx playwright install chromium`.
+3. Start the application in one terminal: `npm run dev`.
+4. Start a feature run from a clean Git working tree in another terminal:
+
+   ```bash
+   npm run loop -- --feature "Describe the feature to build"
+   ```
+
+The runner verifies that `http://localhost:3000` is healthy before it starts. It writes run data to `.ai-loop/runs/<run-id>/`; this includes the prompt, plan, append-only events, command logs, agent output, and final result. That directory is intentionally excluded from Git.
+
+## Safety Rules
+
+The first version accepts only a local PostgreSQL URL, never records database URLs in run artifacts, requires a clean working tree, and stops for human review on ambiguity, agent failure, unsafe schema work, or exhausted retries. It creates a feature branch and can commit verified changes, but never merges, pushes, deploys, resets the database, or performs destructive database operations. Migration status begins after the first Prisma migration is created; Prisma generation is always required.
+
+See [the orchestration design](docs/orchestrator-design.md) for the lifecycle and [the agent runtime contract](docs/agent-runtime-contract.md) for the adapter protocol.
+
+---
+
 This is a [Next.js](https://nextjs.org) project bootstrapped with [`create-next-app`](https://nextjs.org/docs/app/api-reference/cli/create-next-app).
 
 ## Getting Started

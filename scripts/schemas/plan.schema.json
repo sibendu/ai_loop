@@ -1,0 +1,30 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["summary", "acceptanceCriteria", "steps"],
+  "properties": {
+    "summary": { "type": "string" },
+    "acceptanceCriteria": {
+      "type": "array",
+      "minItems": 1,
+      "items": { "type": "string" }
+    },
+    "steps": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id", "title", "instructions", "dependsOn", "successCriteria", "mayChangeDatabase"],
+        "properties": {
+          "id": { "type": "string", "pattern": "^[a-z0-9-]+$" },
+          "title": { "type": "string" },
+          "instructions": { "type": "string" },
+          "dependsOn": { "type": "array", "items": { "type": "string" } },
+          "successCriteria": { "type": "array", "minItems": 1, "items": { "type": "string" } },
+          "mayChangeDatabase": { "type": "boolean" }
+        }
+      }
+    }
+  }
+}

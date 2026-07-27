@@ -1,0 +1,426 @@
+import { appendFile, mkdir, readFile, writeFile } from "node:fs/promises";
+import { existsSync } from "node:fs";
+import { join, resolve } from "node:path";
+import { spawn } from "node:child_process";
+
+type RunStatus = "completed" | "blocked" | "needs_human_review" | "failed";
+
+type PlanStep = {
+  id: string;
+  title: string;
+  instructions: string;
+  dependsOn: string[];
+  successCriteria: string[];
+  mayChangeDatabase: boolean;
+};
+
+type FeaturePlan = {
+  summary: string;
+  acceptanceCriteria: string[];
+  steps: PlanStep[];
+};
+
+type AgentResult = {
+  status: "completed" | "blocked" | "needs_changes";
+  summary: string;
+  evidence: string[];
+  needsHumanReview: boolean;
+};
+
+type CommandResult = {
+  command: string;
+  exitCode: number;
+  outputFile: string;
+};
+
+type RunContext = {
+  root: string;
+  runDirectory: string;
+  eventsFile: string;
+  feature: string;
+  baseRevision: string;
+  branch: string;
+};
+
+class HumanReviewRequired extends Error {}
+
+const baseUrl = process.env.PLAYWRIGHT_BASE_URL ?? "http://localhost:3000";
+const maxStepAttempts = 2;
+
+function parseFeature(args: string[]) {
+  const featureIndex = args.indexOf("--feature");
+  if (featureIndex === -1 || !args[featureIndex + 1]?.trim()) {
+    throw new Error('Usage: npm run loop -- --feature "Describe the feature to build"');
+  }
+
+  return args[featureIndex + 1].trim();
+}
+
+function command(name: string) {
+  return process.platform === "win32" ? `${name}.cmd` : name;
+}
+
+function runId() {
+  return new Date().toISOString().replace(/[:.]/g, "-");
+}
+
+function slug(value: string) {
+  return value
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/(^-|-$)/g, "")
+    .slice(0, 48) || "feature";
+}
+
+async function appendEvent(context: RunContext, type: string, data: Record<string, unknown> = {}) {
+  await appendFile(
+    context.eventsFile,
+    `${JSON.stringify({ timestamp: new Date().toISOString(), type, ...data })}\n`,
+    "utf8",
+  );
+}
+
+async function runProcess(
+  context: RunContext,
+  label: string,
+  executable: string,
+  args: string[],
+  cwd = context.root,
+  environment = process.env,
+) {
+  const outputFile = join(context.runDirectory, `${label}.log`);
+  await appendEvent(context, "command_started", { label, executable, args, cwd });
+
+  const result = await new Promise<CommandResult>((resolvePromise, rejectPromise) => {
+    const child = spawn(executable, args, { cwd, env: environment, shell: false, windowsHide: true });
+    let output = "";
+
+    const capture = (chunk: Buffer) => {
+      const text = chunk.toString();
+      output += text;
+      for (const line of text.split(/\r?\n/)) {
+        if (line.trim()) {
+          void appendEvent(context, "command_output", { label, line });
+        }
+      }
+    };
+
+    child.stdout?.on("data", capture);
+    child.stderr?.on("data", capture);
+    child.on("error", rejectPromise);
+    child.on("close", async (code) => {
+      await writeFile(outputFile, output, "utf8");
+      resolvePromise({ command: `${executable} ${args.join(" ")}`, exitCode: code ?? 1, outputFile });
+    });
+  });
+
+  await appendEvent(context, "command_finished", { label, ...result });
+  return result;
+}
+
+async function git(context: RunContext, label: string, args: string[]) {
+  return runProcess(context, label, "git", args);
+}
+
+async function gitOutput(context: RunContext, label: string, args: string[]) {
+  const result = await git(context, label, args);
+  if (result.exitCode !== 0) {
+    throw new Error(`Git command failed: ${result.command}. See ${result.outputFile}`);
+  }
+  return (await readFile(result.outputFile, "utf8")).trim();
+}
+
+async function assertPreflight(context: RunContext) {
+  const status = await gitOutput(context, "preflight-status", ["status", "--porcelain"]);
+  if (status) {
+    throw new HumanReviewRequired(
+      "The repository is not clean. Commit, stash, or discard existing changes before starting a managed feature run.",
+    );
+  }
+
+  if (!existsSync(join(context.root, ".env"))) {
+    throw new HumanReviewRequired(
+      "Missing .env. Copy .env.example to .env and configure the local PostgreSQL URL before running the loop.",
+    );
+  }
+
+  const envFile = await readFile(join(context.root, ".env"), "utf8");
+  const databaseUrl = envFile.match(/^DATABASE_URL=["']?([^"'\r\n]+)["']?/m)?.[1];
+  if (!databaseUrl) {
+    throw new HumanReviewRequired("DATABASE_URL is missing from .env.");
+  }
+
+  const parsedUrl = new URL(databaseUrl);
+  if (!new Set(["localhost", "127.0.0.1", "::1"]).has(parsedUrl.hostname)) {
+    throw new HumanReviewRequired("The first version only permits a local DATABASE_URL.");
+  }
+
+  await waitForDevServer(context);
+}
+
+async function waitForDevServer(context: RunContext) {
+  const deadline = Date.now() + 30_000;
+  while (Date.now() < deadline) {
+    try {
+      const response = await fetch(baseUrl);
+      if (response.ok) {
+        await appendEvent(context, "development_server_ready", { baseUrl });
+        return;
+      }
+    } catch {
+      // The developer may still be starting the server.
+    }
+    await new Promise((resolvePromise) => setTimeout(resolvePromise, 1_000));
+  }
+
+  throw new HumanReviewRequired(`The development server did not become healthy at ${baseUrl} within 30 seconds.`);
+}
+
+function planPrompt(feature: string) {
+  return `You are the planner in a local feature-delivery loop. Read AGENTS.md, CLAUDE.md, and docs/orchestrator-design.md. Inspect the repository without modifying it.
+
+Feature request:
+${feature}
+
+Return only JSON matching the supplied schema. Create a small, dependency-aware plan. Every acceptance criterion must be objectively verifiable. Mark mayChangeDatabase true only if the step needs a Prisma schema or migration change. Do not include commits, pushes, deployments, destructive resets, or production actions.`;
+}
+
+function implementationPrompt(context: RunContext, step: PlanStep, previousFailure?: string) {
+  return `You are the implementer in a local feature-delivery loop. Read AGENTS.md, CLAUDE.md, docs/orchestrator-design.md, and the feature plan at ${join(context.runDirectory, "plan.json")}.
+
+Original feature request:
+${context.feature}
+
+Assigned step (${step.id}): ${step.title}
+Instructions: ${step.instructions}
+Success criteria:
+${step.successCriteria.map((criterion) => `- ${criterion}`).join("\n")}
+
+Work directly in the current repository. Make the smallest complete change, add focused tests, and preserve existing behavior. Do not commit, push, deploy, change secrets, run prisma migrate reset, use db push, or use destructive database operations. If a schema change is necessary, create a named Prisma migration for the local PostgreSQL database and verify it. The app is already running at ${baseUrl}; add Playwright coverage for user-visible behavior.
+${previousFailure ? `\nThe previous verification failed. Fix these concrete failures before reporting completion:\n${previousFailure}` : ""}
+
+Return only JSON matching the supplied schema. Set needsHumanReview to true if requirements are ambiguous, risky, or cannot be verified.`;
+}
+
+function reviewPrompt(context: RunContext, plan: FeaturePlan, verification: CommandResult[]) {
+  return `You are the independent reviewer in a local feature-delivery loop. Read AGENTS.md, docs/orchestrator-design.md, the original feature request, plan, current diff, and verification logs. Do not modify files.
+
+Feature request:
+${context.feature}
+
+Acceptance criteria:
+${plan.acceptanceCriteria.map((criterion) => `- ${criterion}`).join("\n")}
+
+Verification evidence files:
+${verification.map((result) => `- ${result.outputFile} (exit ${result.exitCode})`).join("\n")}
+
+Approve only if every criterion is evidenced and the change is safe. Require human review for ambiguity, untested behavior, unsafe migrations, missing evidence, or security concerns. Return only JSON matching the supplied schema.`;
+}
+
+async function invokeAgent(
+  context: RunContext,
+  role: string,
+  sandbox: "read-only" | "workspace-write",
+  prompt: string,
+  schema: string,
+) {
+  const outputFile = join(context.runDirectory, `${role}.json`);
+  const result = await runProcess(context, role, command("codex"), [
+    "exec",
+    "--json",
+    "--sandbox",
+    sandbox,
+    "--cd",
+    context.root,
+    "--output-schema",
+    schema,
+    "--output-last-message",
+    outputFile,
+    prompt,
+  ]);
+
+  if (result.exitCode !== 0 || !existsSync(outputFile)) {
+    throw new HumanReviewRequired(`The ${role} agent did not complete. See ${result.outputFile}.`);
+  }
+
+  const head = await gitOutput(context, `${role}-head`, ["rev-parse", "HEAD"]);
+  if (head !== context.baseRevision) {
+    throw new HumanReviewRequired(`${role} created a commit. Managed agents must not commit independently.`);
+  }
+
+  try {
+    return JSON.parse(await readFile(outputFile, "utf8")) as AgentResult | FeaturePlan;
+  } catch {
+    throw new HumanReviewRequired(`${role} returned invalid structured output. See ${outputFile}.`);
+  }
+}
+
+function validatePlan(plan: FeaturePlan) {
+  const ids = new Set(plan.steps.map((step) => step.id));
+  for (const step of plan.steps) {
+    if (step.dependsOn.includes(step.id) || step.dependsOn.some((dependency) => !ids.has(dependency))) {
+      throw new HumanReviewRequired(`The plan has invalid dependencies for step ${step.id}.`);
+    }
+  }
+}
+
+async function verify(context: RunContext, label: string) {
+  const checks: Array<[string, string, string[]]> = [
+    [`${label}-lint`, command("npm"), ["run", "lint"]],
+    [`${label}-typecheck`, command("npm"), ["run", "typecheck"]],
+    [`${label}-prisma-generate`, command("npm"), ["run", "db:generate"]],
+    [`${label}-playwright`, command("npm"), ["run", "test:e2e"]],
+  ];
+
+  if (existsSync(join(context.root, "prisma", "migrations"))) {
+    checks.splice(3, 0, [`${label}-prisma-status`, command("npm"), ["run", "db:migrate:status"]]);
+  } else {
+    await appendEvent(context, "verification_skipped", {
+      check: "prisma-migrate-status",
+      reason: "No Prisma migration directory exists yet.",
+    });
+  }
+
+  const results: CommandResult[] = [];
+  for (const [checkLabel, executable, args] of checks) {
+    const environment = checkLabel.endsWith("-playwright")
+      ? { ...process.env, AI_LOOP_ARTIFACT_DIR: join(context.runDirectory, "evidence", "playwright") }
+      : process.env;
+    const result = await runProcess(context, checkLabel, executable, args, context.root, environment);
+    results.push(result);
+    if (result.exitCode !== 0) {
+      break;
+    }
+  }
+  return results;
+}
+
+function failedChecks(results: CommandResult[]) {
+  return results.filter((result) => result.exitCode !== 0);
+}
+
+async function runStep(context: RunContext, step: PlanStep, schema: string) {
+  for (let attempt = 1; attempt <= maxStepAttempts; attempt += 1) {
+    const failure = attempt === 1 ? undefined : "Read the previous verification logs in the run directory and repair the failures.";
+    const implementation = (await invokeAgent(
+      context,
+      `implement-${step.id}-${attempt}`,
+      "workspace-write",
+      implementationPrompt(context, step, failure),
+      schema,
+    )) as AgentResult;
+
+    if (implementation.needsHumanReview || implementation.status === "blocked") {
+      throw new HumanReviewRequired(`Implementer requested human review for step ${step.id}: ${implementation.summary}`);
+    }
+
+    const verification = await verify(context, `${step.id}-${attempt}`);
+    if (failedChecks(verification).length === 0) {
+      await appendEvent(context, "step_verified", { step: step.id, attempt, verification });
+      return verification;
+    }
+
+    await appendEvent(context, "step_verification_failed", { step: step.id, attempt, verification });
+  }
+
+  throw new HumanReviewRequired(`Step ${step.id} exhausted ${maxStepAttempts} attempts. Review its evidence logs.`);
+}
+
+async function commit(context: RunContext) {
+  const changed = await gitOutput(context, "commit-status", ["status", "--porcelain"]);
+  if (!changed) {
+    throw new HumanReviewRequired("The run passed checks but produced no changes to commit.");
+  }
+
+  const add = await git(context, "commit-add", ["add", "--all"]);
+  if (add.exitCode !== 0) {
+    throw new HumanReviewRequired(`Could not stage the verified changes. See ${add.outputFile}.`);
+  }
+
+  const message = `feat: ${slug(context.feature).replace(/-/g, " ")}`;
+  const result = await git(context, "commit", ["commit", "-m", message]);
+  if (result.exitCode !== 0) {
+    throw new HumanReviewRequired(`Could not create the verified commit. See ${result.outputFile}.`);
+  }
+}
+
+async function writeResult(context: RunContext, status: RunStatus, detail: string) {
+  await writeFile(
+    join(context.runDirectory, "result.json"),
+    `${JSON.stringify({ status, detail, finishedAt: new Date().toISOString() }, null, 2)}\n`,
+    "utf8",
+  );
+  await appendEvent(context, "run_finished", { status, detail });
+}
+
+async function main() {
+  const root = resolve(process.cwd());
+  const feature = parseFeature(process.argv.slice(2));
+  const id = runId();
+  const runDirectory = join(root, ".ai-loop", "runs", id);
+  await mkdir(runDirectory, { recursive: true });
+
+  const context: RunContext = {
+    root,
+    runDirectory,
+    eventsFile: join(runDirectory, "events.jsonl"),
+    feature,
+    baseRevision: "",
+    branch: "",
+  };
+
+  await writeFile(join(runDirectory, "feature.md"), `# Feature Request\n\n${feature}\n`, "utf8");
+  await appendEvent(context, "run_started", { feature, baseUrl });
+
+  try {
+    context.baseRevision = await gitOutput(context, "base-revision", ["rev-parse", "HEAD"]);
+    await assertPreflight(context);
+
+    context.branch = `ai-loop/${slug(feature)}-${id.slice(0, 10)}`;
+    const branch = await git(context, "create-branch", ["switch", "-c", context.branch]);
+    if (branch.exitCode !== 0) {
+      throw new HumanReviewRequired(`Could not create feature branch ${context.branch}. See ${branch.outputFile}.`);
+    }
+
+    const planSchema = join(context.root, "scripts", "schemas", "plan.schema.json");
+    const resultSchema = join(context.root, "scripts", "schemas", "agent-result.schema.json");
+    const plan = (await invokeAgent(context, "plan", "read-only", planPrompt(feature), planSchema)) as FeaturePlan;
+    validatePlan(plan);
+    await writeFile(join(context.runDirectory, "plan.json"), `${JSON.stringify(plan, null, 2)}\n`, "utf8");
+    await appendEvent(context, "plan_accepted", { plan });
+
+    const completed = new Set<string>();
+    const evidence: CommandResult[] = [];
+    while (completed.size < plan.steps.length) {
+      const next = plan.steps.find((step) => !completed.has(step.id) && step.dependsOn.every((dependency) => completed.has(dependency)));
+      if (!next) {
+        throw new HumanReviewRequired("The plan has a dependency cycle and cannot be scheduled.");
+      }
+      evidence.push(...(await runStep(context, next, resultSchema)));
+      completed.add(next.id);
+    }
+
+    const build = await runProcess(context, "final-build", command("npm"), ["run", "build"]);
+    evidence.push(build);
+    if (build.exitCode !== 0) {
+      throw new HumanReviewRequired(`Final build failed. See ${build.outputFile}.`);
+    }
+
+    const review = (await invokeAgent(context, "review", "read-only", reviewPrompt(context, plan, evidence), resultSchema)) as AgentResult;
+    if (review.needsHumanReview || review.status !== "completed") {
+      throw new HumanReviewRequired(`Reviewer did not approve the feature: ${review.summary}`);
+    }
+
+    await commit(context);
+    await writeResult(context, "completed", "Feature verified and committed on the feature branch.");
+    process.stdout.write(`Completed. Audit trail: ${context.runDirectory}\n`);
+  } catch (error) {
+    const detail = error instanceof Error ? error.message : "Unexpected failure";
+    const status: RunStatus = error instanceof HumanReviewRequired ? "needs_human_review" : "failed";
+    await writeResult(context, status, detail);
+    process.stderr.write(`${status}: ${detail}\nAudit trail: ${context.runDirectory}\n`);
+    process.exitCode = status === "needs_human_review" ? 2 : 1;
+  }
+}
+
+void main();
