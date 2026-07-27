@@ -430,9 +430,14 @@ function failedChecks(results: CommandResult[]) {
   return results.filter((result) => result.exitCode !== 0);
 }
 
+function requiresRepositoryChange(step: PlanStep) {
+  return !/^read-/.test(step.id) && !/^verify-/.test(step.id);
+}
+
 async function runStep(context: RunContext, step: PlanStep, schema: string) {
   for (let attempt = 1; attempt <= maxStepAttempts; attempt += 1) {
     const failure = attempt === 1 ? undefined : "Read the previous verification logs in the run directory and repair the failures.";
+    const beforeStatus = await gitOutput(context, `${step.id}-${attempt}-before-status`, ["status", "--porcelain"]);
     const implementation = (await invokeAgent(
       context,
       `implement-${step.id}-${attempt}`,
@@ -443,6 +448,16 @@ async function runStep(context: RunContext, step: PlanStep, schema: string) {
 
     if (implementation.needsHumanReview || implementation.status === "blocked") {
       throw new HumanReviewRequired(`Implementer requested human review for step ${step.id}: ${implementation.summary}`);
+    }
+
+    const afterStatus = await gitOutput(context, `${step.id}-${attempt}-after-status`, ["status", "--porcelain"]);
+    if (requiresRepositoryChange(step) && afterStatus === beforeStatus) {
+      throw new HumanReviewRequired(
+        `Step ${step.id} reported completion without creating any repository changes. Review ${join(
+          context.runDirectory,
+          `implement-${step.id}-${attempt}.log`,
+        )}.`,
+      );
     }
 
     const verification = await verify(context, `${step.id}-${attempt}`);
