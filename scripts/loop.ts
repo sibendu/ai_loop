@@ -139,28 +139,34 @@ async function runProcess(
   args: string[],
   cwd = context.root,
   environment = process.env,
+  input?: string,
 ) {
   const outputFile = join(context.runDirectory, `${label}.log`);
   await appendEvent(context, "command_started", { label, executable, args, cwd });
 
   const result = await new Promise<CommandResult>((resolvePromise, rejectPromise) => {
     const runsThroughCmd = process.platform === "win32" && /\.(cmd|bat)$/i.test(executable);
+    const stdio: ["ignore" | "pipe", "pipe", "pipe"] = [input === undefined ? "ignore" : "pipe", "pipe", "pipe"];
     const child = runsThroughCmd
       ? spawn(process.env.ComSpec ?? "cmd.exe", ["/d", "/s", "/c", executable, ...args], {
           cwd,
           env: environment,
           shell: false,
-          stdio: ["ignore", "pipe", "pipe"],
+          stdio,
           windowsHide: true,
         })
       : spawn(executable, args, {
           cwd,
           env: environment,
           shell: false,
-          stdio: ["ignore", "pipe", "pipe"],
+          stdio,
           windowsHide: true,
         });
     let output = "";
+
+    if (input !== undefined) {
+      child.stdin?.end(input);
+    }
 
     const capture = (chunk: Buffer) => {
       const text = chunk.toString();
@@ -321,8 +327,7 @@ async function invokeAgent(
     schema,
     "--output-last-message",
     outputFile,
-    prompt,
-  ]);
+  ], context.root, process.env, prompt);
 
   if (result.exitCode !== 0 || !existsSync(outputFile)) {
     throw new HumanReviewRequired(`The ${role} agent did not complete. See ${result.outputFile}.`);
