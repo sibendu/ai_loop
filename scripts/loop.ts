@@ -200,14 +200,18 @@ async function waitForDevServer(context: RunContext) {
 }
 
 function planPrompt(feature: string) {
-  return `You are the planner in a local feature-delivery loop. Read AGENTS.md, CLAUDE.md, docs/orchestrator-design.md, and relevant repository files without modifying them.
+  return `You are the planner in a local feature-delivery loop. Read AGENTS.md and the application files needed to plan this app feature without modifying files.
 
-Feature request:
+Requested app feature:
 ${feature}
 
 Return only final JSON matching the supplied schema.
 
-The plan must be an implementation plan for the requested feature itself. Do not return a plan for inspecting the repository, clarifying the feature, starting the loop, planning the feature, implementing generic steps, verifying generically, or committing. The orchestrator has already handled run setup.
+The plan must be an implementation plan for the requested application feature itself. Do not return a plan for inspecting the repository, clarifying the feature, starting the loop, planning the feature, implementing generic steps, verifying generically, hardening the orchestrator, or committing. The orchestrator has already handled run setup.
+
+Treat scripts/loop.ts, docs/orchestrator-design.md, docs/agent-runtime-contract.md, schemas, and .ai-loop artifacts as policy/runtime context only, not as feature targets. Focus on app/, prisma/, tests/e2e/, package.json, and relevant Next.js docs under node_modules/next/dist/docs/.
+
+For OAuth registration/login requests, the plan must include feature-specific steps for the Customer data model, OAuth provider/session integration, registration and login user flows, home/logout UI, and Playwright coverage.
 
 Create a small, dependency-aware feature plan with concrete success criteria that mention the feature's domain objects and user-visible behavior. Every acceptance criterion must be objectively verifiable. Mark mayChangeDatabase true only if the step needs a Prisma schema or migration change. Do not include commits, pushes, deployments, destructive resets, production actions, or secret changes.`;
 }
