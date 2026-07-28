@@ -1,0 +1,140 @@
+{
+  "nodes": [
+    {
+      "id": "app_auth_continue_oauth_redirect_oauthredirect",
+      "label": "OAuthRedirect",
+      "file_type": "code",
+      "source_file": "app/auth/continue/oauth-redirect.tsx",
+      "source_location": "L10",
+      "_origin": "ast"
+    },
+    {
+      "id": "app_auth_continue_page_oauthcontinuepage",
+      "label": "OAuthContinuePage",
+      "file_type": "code",
+      "source_file": "app/auth/continue/page.tsx",
+      "source_location": "L9",
+      "_origin": "ast"
+    },
+    {
+      "id": "app_auth_start_route_post",
+      "label": "POST",
+      "file_type": "code",
+      "source_file": "app/auth/start/route.ts",
+      "source_location": "L11",
+      "_origin": "ast"
+    },
+    {
+      "id": "app_layout_rootlayout",
+      "label": "RootLayout",
+      "file_type": "code",
+      "source_file": "app/layout.tsx",
+      "source_location": "L20",
+      "_origin": "ast"
+    },
+    {
+      "id": "app_login_page_loginpage",
+      "label": "LoginPage",
+      "file_type": "code",
+      "source_file": "app/login/page.tsx",
+      "source_location": "L9",
+      "_origin": "ast"
+    },
+    {
+      "id": "app_logout_route_get",
+      "label": "GET",
+      "file_type": "code",
+      "source_file": "app/logout/route.ts",
+      "source_location": "L16",
+      "_origin": "ast"
+    },
+    {
+      "id": "app_page_home",
+      "label": "Home",
+      "file_type": "code",
+      "source_file": "app/page.tsx",
+      "source_location": "L6",
+      "_origin": "ast"
+    },
+    {
+      "id": "app_register_page_registerpage",
+      "label": "RegisterPage",
+      "file_type": "code",
+      "source_file": "app/register/page.tsx",
+      "source_location": "L10",
+      "_origin": "ast"
+    },
+    {
+      "id": "lib_auth_findcustomerforaccount",
+      "label": "findCustomerForAccount",
+      "file_type": "code",
+      "source_file": "lib/auth.ts",
+      "source_location": "L36",
+      "_origin": "ast"
+    },
+    {
+      "id": "lib_auth_ensurecustomerforaccount",
+      "label": "ensureCustomerForAccount",
+      "file_type": "code",
+      "source_file": "lib/auth.ts",
+      "source_location": "L47",
+      "_origin": "ast"
+    },
+    {
+      "id": "lib_auth_buildauthoptions",
+      "label": "buildAuthOptions",
+      "file_type": "code",
+      "source_file": "lib/auth.ts",
+      "source_location": "L69",
+      "_origin": "ast"
+    }
+  ],
+  "edges": [
+    {
+      "source": "app_api_auth_nextauth_route",
+      "target": "lib_auth_buildauthoptions",
+      "relation": "imports",
+      "context": "import",
+      "confidence": "EXTRACTED",
+      "source_file": "app/api/auth/[...nextauth]/route.ts",
+      "source_location": "L5",
+      "weight": 1.0,
+      "_origin": "ast"
+    },
+    {
+      "source": "app_auth_continue_page",
+      "target": "app_auth_continue_oauth_redirect_oauthredirect",
+      "relation": "imports",
+      "context": "import",
+      "confidence": "EXTRACTED",
+      "source_file": "app/auth/continue/page.tsx",
+      "source_location": "L3",
+      "weight": 1.0,
+      "_origin": "ast"
+    },
+    {
+      "source": "app_page",
+      "target": "lib_auth_buildauthoptions",
+      "relation": "imports",
+      "context": "import",
+      "confidence": "EXTRACTED",
+      "source_file": "app/page.tsx",
+      "source_location": "L4",
+      "weight": 1.0,
+      "_origin": "ast"
+    },
+    {
+      "source": "c_workspace_ai_ai_loop_app_api_auth_nextauth_route_handler",
+      "target": "lib_auth_buildauthoptions",
+      "relation": "calls",
+      "context": "call",
+      "confidence": "EXTRACTED",
+      "source_file": "app/api/auth/[...nextauth]/route.ts",
+      "source_location": "L13",
+      "weight": 1.0,
+      "_origin": "ast"
+    }
+  ],
+  "input_tokens": 0,
+  "output_tokens": 0
+}
