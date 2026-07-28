@@ -17,6 +17,12 @@ Each feature run creates durable audit history in `.ai-loop/runs/<run-id>/`:
 - `evidence/` — test output, screenshots, traces, and review findings.
 - `result.json` — final status and category/detail when human review is needed.
 
+## Project Configuration Contract
+
+`.ai-loop/project.json` is the technology boundary. It declares the project architecture and structured preflight/verification commands (`executable` plus `args`). It can also declare an environment file and required variable names, an application health URL, database URL policy/migration status command, browser requirements, and a final build command.
+
+The engine uses only this contract for stack-specific checks. A project without a database, browser tests, or a running service omits those sections. Secret values never belong in the file.
+
 ## Required Agent Behavior
 
 Agents must read `AGENTS.md`, work only in their assigned repository/worktree, add or update focused tests, and report commands actually run. A step is complete only when its listed checks pass and its expected evidence exists.

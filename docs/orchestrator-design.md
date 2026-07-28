@@ -14,16 +14,24 @@ npm run loop -- --feature "Add team invitations"
 
 Use `--runtime codex-cli` by default. `--runtime claude-cli` uses the same contract, but the Claude Code CLI invocation must be configured before unattended use.
 
+Before a run, validate `.ai-loop/project.json`:
+
+```bash
+npm run loop -- --validate-project
+```
+
+The configuration declares the project architecture, structured verification commands, optional health endpoint, optional database policy, and optional browser requirements. The engine must not infer Next.js, Prisma, PostgreSQL, or Playwright from repository files.
+
 ## Execution Sequence
 
 ```text
 Feature prompt
   -> Orchestrator initializes run state
-  -> Environment verifier checks Node/npm, Prisma/PostgreSQL, Playwright/browser, and dev server
+  -> Environment verifier checks declared tools, optional database policy, optional browser capability, and optional health endpoint
   -> Planner creates plan + acceptance contract + test contract + truth table
   -> Orchestrator validates plan and acquires locks
   -> Implementer performs dependency-safe steps
-  -> Verifier runs lint, typecheck, Prisma checks, Playwright
+  -> Verifier runs the configured verification commands
   -> Reviewer checks evidence matrix against the contract
   -> Fixable gap: Recovery agent patches and re-verifies
   -> Ambiguity/risk: human review

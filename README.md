@@ -1,23 +1,41 @@
 # Cooperative Feature Loop
 
-This project contains a local, Codex-driven feature-delivery loop. It plans a feature, implements verified steps on a dedicated branch, runs Prisma and Playwright checks against a manually started development server, records an audit trail, and commits only after independent review.
+This project contains a local, Codex-driven feature-delivery loop. It plans a feature, implements verified steps on a dedicated branch, runs the checks declared by the project, records an audit trail, and commits only after independent review.
 
 ## Local Setup
 
-1. Copy `.env.example` to `.env` and set the local PostgreSQL `DATABASE_URL`.
-2. Install the Playwright browser once: `npx playwright install chromium`.
-3. Start the application in one terminal: `npm run dev`.
-4. Start a feature run from a clean Git working tree in another terminal:
+1. Review [`.ai-loop/project.json`](.ai-loop/project.json). It declares this application's environment, health check, database policy, browser capability, and verification commands.
+2. Validate it before the first run:
+
+   ```bash
+   npm run loop -- --validate-project
+   ```
+
+3. Copy `.env.example` to `.env`, install the configured browser if required, and start the application using the command appropriate for the project.
+4. Start a feature run from a clean Git working tree:
 
    ```bash
    npm run loop -- --feature "Describe the feature to build"
    ```
 
-The runner verifies that `http://localhost:3000` is healthy before it starts. It writes run data to `.ai-loop/runs/<run-id>/`; this includes the prompt, plan, append-only events, command logs, agent output, and final result. That directory is intentionally excluded from Git.
+The runner performs only the configured preflight checks. It writes run data to `.ai-loop/runs/<run-id>/`; this includes the prompt, plan, append-only events, command logs, agent output, and final result. Run artifacts are intentionally excluded from Git.
+
+## Adapting the Loop to Another Architecture
+
+Copy `.ai-loop/project.json` into the other repository and replace its declared commands. Commands are structured as an executable plus arguments, so the loop never needs a shell string. Configure only capabilities the project uses:
+
+- `verification.commands`: lint, unit, integration, E2E, static analysis, or other required checks.
+- `verification.finalBuild`: optional production build/package command.
+- `preflight.commands`: optional availability/readiness checks for project tools such as Python, Go, Java, or .NET.
+- `application`: optional health URL for an already-running service.
+- `database`: optional provider, local-only URL policy, and migration-status command.
+- `browser`: optional browser runtime requirements for Playwright/Cypress-style tests.
+
+No Next.js, Prisma, PostgreSQL, or Playwright behavior is assumed when those sections and commands are absent. Keep required secrets as variable names only; never put values in this file.
 
 ## Safety Rules
 
-The first version accepts only a local PostgreSQL URL, never records database URLs in run artifacts, requires a clean working tree, and stops for human review on ambiguity, agent failure, unsafe schema work, or exhausted retries. It creates a feature branch and can commit verified changes, but never merges, pushes, deploys, resets the database, or performs destructive database operations. Migration status begins after the first Prisma migration is created; Prisma generation is always required.
+The loop applies only the configured local-database policy, never records database URLs in run artifacts, requires a clean working tree, and stops for human review on ambiguity, agent failure, unsafe schema work, or exhausted retries. It creates a feature branch and can commit verified changes, but never merges, pushes, deploys, resets a database, or performs destructive database operations.
 
 See [the orchestration design](docs/orchestrator-design.md) for the lifecycle and [the agent runtime contract](docs/agent-runtime-contract.md) for the adapter protocol.
 

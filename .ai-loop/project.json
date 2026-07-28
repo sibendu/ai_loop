@@ -1,0 +1,57 @@
+{
+  "$schema": "./project.schema.json",
+  "version": 1,
+  "project": {
+    "name": "Cooperativ",
+    "architecture": "Next.js web application with Prisma and PostgreSQL"
+  },
+  "environment": {
+    "file": ".env",
+    "requiredVariables": [
+      "DATABASE_URL",
+      "GOOGLE_CLIENT_ID",
+      "GOOGLE_CLIENT_SECRET",
+      "GITHUB_ID",
+      "GITHUB_SECRET",
+      "NEXTAUTH_SECRET",
+      "NEXTAUTH_URL"
+    ]
+  },
+  "application": {
+    "healthUrl": "http://localhost:3000",
+    "waitForHealthMs": 30000
+  },
+  "database": {
+    "provider": "postgresql",
+    "urlVariable": "DATABASE_URL",
+    "localOnly": true,
+    "migrationStatus": {
+      "id": "db-migrate-status",
+      "executable": "npm",
+      "args": ["run", "db:migrate:status"]
+    }
+  },
+  "browser": {
+    "required": true,
+    "testFramework": "playwright",
+    "executablePathEnvironmentVariable": "PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH",
+    "disableVideoWithoutFfmpeg": true
+  },
+  "preflight": {
+    "commands": [
+      { "id": "node", "executable": "node", "args": ["--version"] },
+      { "id": "npm", "executable": "npm", "args": ["--version"] },
+      { "id": "npx", "executable": "npx", "args": ["--version"] },
+      { "id": "git", "executable": "git", "args": ["--version"] }
+    ]
+  },
+  "verification": {
+    "commands": [
+      { "id": "lint", "executable": "npm", "args": ["run", "lint"] },
+      { "id": "typecheck", "executable": "npm", "args": ["run", "typecheck"] },
+      { "id": "db-generate", "executable": "npm", "args": ["run", "db:generate"] },
+      { "id": "e2e", "executable": "npm", "args": ["run", "test:e2e"] }
+    ],
+    "finalBuild": { "id": "build", "executable": "npm", "args": ["run", "build"] }
+  }
+}

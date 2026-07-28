@@ -31,7 +31,9 @@ yarn-error.log*
 .pnpm-debug.log*
 
 # local autonomous-agent run artifacts
-/.ai-loop/
+/.ai-loop/*
+!/.ai-loop/project.json
+!/.ai-loop/project.schema.json
 
 # generated Prisma client
 /generated/

@@ -2,6 +2,7 @@ import { appendFile, mkdir, readFile, readdir, writeFile } from "node:fs/promise
 import { existsSync, readdirSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { spawn } from "node:child_process";
+import { loadProjectConfig, type ProjectCommand, type ProjectConfig } from "./project-config";
 
 type RunStatus = "completed" | "blocked" | "needs_human_review" | "failed";
 type AgentRuntime = "codex-cli" | "claude-cli";
@@ -78,20 +79,22 @@ type RunContext = {
   baseRevision: string;
   branch: string;
   runtime: AgentRuntime;
+  project: ProjectConfig;
   verificationEnvironment: NodeJS.ProcessEnv;
   environmentReport?: EnvironmentReport;
 };
 
 type EnvironmentReport = {
-  baseUrl: string;
+  project: { name: string; architecture: string };
+  healthUrl?: string;
   envPresence: Record<string, boolean>;
-  database: {
+  database?: {
     configured: boolean;
     localOnly: boolean;
     host?: string;
   };
   commands: Record<string, boolean>;
-  playwright: {
+  browser?: {
     managedBrowserLikelyAvailable: boolean;
     localBrowserPath?: string;
     ffmpegLikelyAvailable: boolean;
@@ -108,19 +111,20 @@ class HumanReviewRequired extends Error {
   }
 }
 
-const baseUrl = process.env.PLAYWRIGHT_BASE_URL ?? "http://localhost:3000";
 const maxStepAttempts = 2;
 const maxReviewAttempts = 2;
 
 type CliOptions = {
-  feature: string;
+  feature?: string;
   planFile?: string;
   runtime: AgentRuntime;
+  validateProject: boolean;
 };
 
 async function parseOptions(args: string[]): Promise<CliOptions> {
   let planFile: string | undefined;
   let runtime: AgentRuntime = "codex-cli";
+  const validateProject = args.includes("--validate-project");
 
   const runtimeEquals = args.find((arg) => arg.startsWith("--runtime="));
   const runtimeIndex = args.indexOf("--runtime");
@@ -156,6 +160,7 @@ async function parseOptions(args: string[]): Promise<CliOptions> {
       feature: (await readFile(resolve(featureFile), "utf8")).trim(),
       planFile,
       runtime,
+      validateProject,
     };
   }
 
@@ -169,6 +174,7 @@ async function parseOptions(args: string[]): Promise<CliOptions> {
       feature: (await readFile(resolve(featureFile), "utf8")).trim(),
       planFile,
       runtime,
+      validateProject,
     };
   }
 
@@ -176,14 +182,17 @@ async function parseOptions(args: string[]): Promise<CliOptions> {
   if (inlineFeature) {
     const feature = inlineFeature.slice("--feature=".length).trim();
     if (feature) {
-      return { feature, planFile, runtime };
+      return { feature, planFile, runtime, validateProject };
     }
   }
 
   const featureIndex = args.indexOf("--feature");
   if (featureIndex === -1 || !args[featureIndex + 1]?.trim()) {
+    if (validateProject) {
+      return { planFile, runtime, validateProject };
+    }
     throw new Error(
-      'Usage: npm run loop -- --feature "Describe the feature to build" [--plan-file .ai-loop/runs/.../plan.json] [--runtime codex-cli|claude-cli]',
+      'Usage: npm run loop -- --feature "Describe the feature to build" [--plan-file .ai-loop/runs/.../plan.json] [--runtime codex-cli|claude-cli] | npm run loop -- --validate-project',
     );
   }
 
@@ -191,7 +200,7 @@ async function parseOptions(args: string[]): Promise<CliOptions> {
     (arg, index) => index > featureIndex && (arg.startsWith("--plan-file") || arg.startsWith("--runtime")),
   );
   const featureArgs = stopAt === -1 ? args.slice(featureIndex + 1) : args.slice(featureIndex + 1, stopAt);
-  return { feature: featureArgs.join(" ").trim(), planFile, runtime };
+  return { feature: featureArgs.join(" ").trim(), planFile, runtime, validateProject };
 }
 
 function command(name: string) {
@@ -210,7 +219,7 @@ function slug(value: string) {
     .slice(0, 48) || "feature";
 }
 
-const sensitiveEnvironmentKeys = [
+const sensitiveEnvironmentKeys = new Set([
   "DATABASE_URL",
   "GOOGLE_CLIENT_ID",
   "GOOGLE_CLIENT_SECRET",
@@ -219,7 +228,15 @@ const sensitiveEnvironmentKeys = [
   "GITHUB_SECRET",
   "NEXTAUTH_SECRET",
   "NEXTAUTH_URL",
-];
+]);
+
+function registerSensitiveEnvironmentKeys(keys: string[]) {
+  for (const key of keys) {
+    if (/^[A-Z][A-Z0-9_]*$/.test(key)) {
+      sensitiveEnvironmentKeys.add(key);
+    }
+  }
+}
 
 function redactSecrets(text: string) {
   let redacted = text;
@@ -365,37 +382,76 @@ async function assertPreflight(context: RunContext) {
   await waitForDevServer(context);
 }
 
+function configuredHealthUrl(context: RunContext) {
+  return process.env.AI_LOOP_HEALTH_URL ?? context.project.application?.healthUrl;
+}
+
+function environmentFilePath(context: RunContext) {
+  const configured = context.project.environment?.file;
+  return configured ? resolve(context.root, configured) : undefined;
+}
+
+function commandExecutable(executable: string) {
+  return executable === "npm" || executable === "npx" ? command(executable) : executable;
+}
+
+async function runConfiguredCommand(
+  context: RunContext,
+  label: string,
+  configured: ProjectCommand,
+  environment = context.verificationEnvironment,
+) {
+  return runProcess(context, label, commandExecutable(configured.executable), configured.args, context.root, environment);
+}
+
 async function verifyEnvironment(context: RunContext): Promise<EnvironmentReport> {
-  if (!existsSync(join(context.root, ".env"))) {
-    throw new HumanReviewRequired(
-      "Missing .env. Copy .env.example to .env and configure the local PostgreSQL URL before running the loop.",
-      "external_dependency",
-    );
+  const envPath = environmentFilePath(context);
+  let envFile = "";
+  if (envPath) {
+    if (!existsSync(envPath)) {
+      throw new HumanReviewRequired(`Missing configured environment file: ${context.project.environment?.file}.`, "external_dependency");
+    }
+    envFile = await readFile(envPath, "utf8");
+  }
+  const requiredVariables = context.project.environment?.requiredVariables ?? [];
+  const envPresence = Object.fromEntries(requiredVariables.map((key) => [key, new RegExp(`^${key}=`, "m").test(envFile)]));
+  const missingVariables = Object.entries(envPresence).filter(([, present]) => !present).map(([key]) => key);
+  if (missingVariables.length > 0) {
+    throw new HumanReviewRequired(`Missing configured environment variables: ${missingVariables.join(", ")}.`, "external_dependency");
   }
 
-  const envFile = await readFile(join(context.root, ".env"), "utf8");
-  const envPresence = Object.fromEntries(
-    sensitiveEnvironmentKeys.map((key) => [key, new RegExp(`^${key}=`, "m").test(envFile)]),
-  );
-  const databaseUrl = envFile.match(/^DATABASE_URL=["']?([^"'\r\n]+)["']?/m)?.[1];
-  if (!databaseUrl) {
-    throw new HumanReviewRequired("DATABASE_URL is missing from .env.", "external_dependency");
-  }
-  const parsedUrl = new URL(databaseUrl);
-  const localOnly = new Set(["localhost", "127.0.0.1", "::1"]).has(parsedUrl.hostname);
-  if (!localOnly) {
-    throw new HumanReviewRequired("The loop only permits a local DATABASE_URL.", "security_risk");
+  let database: EnvironmentReport["database"];
+  const databaseConfig = context.project.database;
+  if (databaseConfig) {
+    const urlVariable = databaseConfig.urlVariable;
+    const databaseUrl = urlVariable ? envFile.match(new RegExp(`^${urlVariable}=["']?([^"'\\r\\n]+)["']?`, "m"))?.[1] : undefined;
+    if (databaseConfig.localOnly && !databaseUrl) {
+      throw new HumanReviewRequired(`${urlVariable ?? "Configured database URL"} is required for a local-only database policy.`, "external_dependency");
+    }
+    let host: string | undefined;
+    let localOnly = !databaseConfig.localOnly;
+    if (databaseUrl) {
+      try {
+        host = new URL(databaseUrl).hostname;
+        localOnly = new Set(["localhost", "127.0.0.1", "::1"]).has(host);
+      } catch {
+        throw new HumanReviewRequired(`${urlVariable ?? "Database URL"} is not a valid URL.`, "external_dependency");
+      }
+      if (databaseConfig.localOnly && !localOnly) {
+        throw new HumanReviewRequired("The configured database policy only permits local database URLs.", "security_risk");
+      }
+    }
+    database = { configured: Boolean(databaseUrl) || !urlVariable, localOnly, host };
   }
 
-  const commands: Record<string, boolean> = {};
-  for (const [label, executable, args] of [
-    ["node", "node", ["--version"]],
-    ["npm", command("npm"), ["--version"]],
-    ["npx", command("npx"), ["--version"]],
-    ["git", "git", ["--version"]],
-  ] as const) {
-    const result = await runProcess(context, `env-${label}`, executable, [...args]);
-    commands[label] = result.exitCode === 0;
+  const commands: Record<string, boolean> = { node: false, git: false };
+  for (const check of [
+    { id: "node", executable: "node", args: ["--version"] },
+    { id: "git", executable: "git", args: ["--version"] },
+    ...(context.project.preflight?.commands ?? []),
+  ]) {
+    const result = await runConfiguredCommand(context, `env-${check.id}`, check);
+    commands[check.id] = result.exitCode === 0;
   }
   const missingCommands = Object.entries(commands)
     .filter(([, available]) => !available)
@@ -407,58 +463,41 @@ async function verifyEnvironment(context: RunContext): Promise<EnvironmentReport
     );
   }
 
-  if (existsSync(join(context.root, "prisma", "migrations"))) {
-    const prismaStatus = await runProcess(
-      context,
-      "env-prisma-migrate-status",
-      command("npm"),
-      ["run", "db:migrate:status"],
-      context.root,
-      context.verificationEnvironment,
-    );
-    if (prismaStatus.exitCode !== 0) {
+  if (databaseConfig?.migrationStatus) {
+    const databaseStatus = await runConfiguredCommand(context, "env-database-status", databaseConfig.migrationStatus);
+    if (databaseStatus.exitCode !== 0) {
       throw new HumanReviewRequired(
-        `Prisma/PostgreSQL preflight failed. See ${prismaStatus.outputFile}.`,
+        `Configured database preflight failed. See ${databaseStatus.outputFile}.`,
         "external_dependency",
       );
     }
   }
 
-  const localBrowserPath = findLocalChromium();
-  const ffmpegLikelyAvailable = findPlaywrightAsset("ffmpeg") !== undefined;
-  const managedBrowserLikelyAvailable =
-    findPlaywrightAsset("chromium") !== undefined || findPlaywrightAsset("chrome-headless-shell") !== undefined;
-  const videoDisabled = !ffmpegLikelyAvailable;
-
-  context.verificationEnvironment = {
-    ...process.env,
-    PLAYWRIGHT_BASE_URL: baseUrl,
-    ...(localBrowserPath ? { PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH: localBrowserPath } : {}),
-    ...(videoDisabled ? { PLAYWRIGHT_DISABLE_VIDEO: "1" } : {}),
-  };
-
-  if (!managedBrowserLikelyAvailable && !localBrowserPath) {
-    throw new HumanReviewRequired(
-      "No Playwright-managed Chromium or local Chrome/Edge executable was found.",
-      "tooling_failure",
-    );
+  let browser: EnvironmentReport["browser"];
+  if (context.project.browser?.required) {
+    const localBrowserPath = findLocalChromium();
+    const ffmpegLikelyAvailable = findPlaywrightAsset("ffmpeg") !== undefined;
+    const managedBrowserLikelyAvailable = findPlaywrightAsset("chromium") !== undefined || findPlaywrightAsset("chrome-headless-shell") !== undefined;
+    const videoDisabled = context.project.browser.disableVideoWithoutFfmpeg === true && !ffmpegLikelyAvailable;
+    if (!managedBrowserLikelyAvailable && !localBrowserPath) {
+      throw new HumanReviewRequired("No configured browser runtime was found for browser-based tests.", "tooling_failure");
+    }
+    const executableVariable = context.project.browser.executablePathEnvironmentVariable;
+    context.verificationEnvironment = {
+      ...context.verificationEnvironment,
+      ...(localBrowserPath && executableVariable ? { [executableVariable]: localBrowserPath } : {}),
+      ...(videoDisabled ? { PLAYWRIGHT_DISABLE_VIDEO: "1" } : {}),
+    };
+    browser = { managedBrowserLikelyAvailable, localBrowserPath, ffmpegLikelyAvailable, videoDisabled };
   }
 
   return {
-    baseUrl,
+    project: context.project.project,
+    healthUrl: configuredHealthUrl(context),
     envPresence,
-    database: {
-      configured: true,
-      localOnly,
-      host: parsedUrl.hostname,
-    },
+    database,
     commands,
-    playwright: {
-      managedBrowserLikelyAvailable,
-      localBrowserPath,
-      ffmpegLikelyAvailable,
-      videoDisabled,
-    },
+    browser,
   };
 }
 
@@ -505,12 +544,14 @@ function findPlaywrightAsset(assetName: string) {
 }
 
 async function waitForDevServer(context: RunContext) {
-  const deadline = Date.now() + 30_000;
+  const healthUrl = configuredHealthUrl(context);
+  if (!healthUrl) return;
+  const deadline = Date.now() + (context.project.application?.waitForHealthMs ?? 30_000);
   while (Date.now() < deadline) {
     try {
-      const response = await fetch(baseUrl);
+      const response = await fetch(healthUrl);
       if (response.ok) {
-        await appendEvent(context, "development_server_ready", { baseUrl });
+        await appendEvent(context, "development_server_ready", { healthUrl });
         return;
       }
     } catch {
@@ -519,10 +560,11 @@ async function waitForDevServer(context: RunContext) {
     await new Promise((resolvePromise) => setTimeout(resolvePromise, 1_000));
   }
 
-  throw new HumanReviewRequired(`The development server did not become healthy at ${baseUrl} within 30 seconds.`);
+  throw new HumanReviewRequired(`The configured application was not healthy at ${healthUrl}.`, "tooling_failure");
 }
 
-function planPrompt(feature: string) {
+function planPrompt(context: RunContext) {
+  const feature = context.feature;
   return `You are the planner in a local feature-delivery loop. Read AGENTS.md and the application files needed to plan this app feature without modifying files.
 
 Requested app feature:
@@ -530,15 +572,16 @@ ${feature}
 
 Return only final JSON matching the supplied schema.
 
-The requested app feature above is the concrete feature request. It is present and complete enough to plan. Do not say the feature request is missing. Do not add a clarify-feature step. If provider-console callback URLs or live OAuth secrets cannot be verified during planning, assume conventional local Next.js OAuth callback routes and make that a verifiable implementation note instead of blocking the plan.
+The requested app feature above is the concrete feature request. It is present and complete enough to plan. Do not say the feature request is missing. Do not add a clarify-feature step. Escalate only when the feature requires a real product decision or unavailable external access.
 
 The plan must be an implementation plan for the requested application feature itself. Do not return a plan for inspecting the repository, clarifying the feature, starting the loop, planning the feature, implementing generic steps, verifying generically, hardening the orchestrator, or committing. The orchestrator has already handled run setup.
 
-Treat scripts/loop.ts, docs/orchestrator-design.md, docs/agent-runtime-contract.md, schemas, and .ai-loop artifacts as policy/runtime context only, not as feature targets. Focus on app/, prisma/, tests/e2e/, package.json, and relevant Next.js docs under node_modules/next/dist/docs/.
+Project configuration (the authoritative technology contract):
+${JSON.stringify(context.project, null, 2)}
 
-For OAuth registration/login requests, the plan must include feature-specific steps for the Customer data model, OAuth provider/session integration, registration and login user flows, home/logout UI, and Playwright coverage.
+Treat scripts/loop.ts, scripts/project-config.ts, docs/, schemas, and .ai-loop run artifacts as policy/runtime context only, not as feature targets. Focus on the application code, data definitions, and tests appropriate for the configured architecture.
 
-Create a small, dependency-aware feature plan with concrete success criteria that mention the feature's domain objects and user-visible behavior. Every acceptance criterion must be objectively verifiable. Mark mayChangeDatabase true only if the step needs a Prisma schema or migration change.
+Create a small, dependency-aware feature plan with concrete success criteria that mention the feature's domain objects and user-visible behavior. Every acceptance criterion must be objectively verifiable. Mark mayChangeDatabase true for any schema, migration, SQL, seed-data, or runtime database change.
 
 Also create:
 - acceptanceContract: one entry per objectively testable criterion, with required evidence.
@@ -570,8 +613,8 @@ ${step.successCriteria.map((criterion) => `- ${criterion}`).join("\n")}
 Acceptance contract:
 ${contextPlanContractText(context)}
 
-Work directly in the current repository. Make the smallest complete change, add focused tests, and preserve existing behavior. Do not commit, push, deploy, change secrets, run prisma migrate reset, use db push, or use destructive database operations. If a schema change is necessary, create a named Prisma migration for the local PostgreSQL database and verify it. The app is already running at ${baseUrl}; add Playwright coverage for user-visible behavior.
-Use Windows-safe commands: npm.cmd/npx.cmd, PowerShell -LiteralPath for bracketed paths, and never dump .env or environment variables. Use presence checks only.
+Work directly in the current repository. Make the smallest complete change, add focused tests, and preserve existing behavior. Do not commit, push, deploy, change secrets, or use destructive database operations. Follow the configured database and verification commands; never invent a technology-specific command. ${configuredHealthUrl(context) ? `The configured application health endpoint is ${configuredHealthUrl(context)}.` : "This project has no configured application health endpoint."}
+Use safe, explicit commands for the host platform and never dump .env or environment variables. Use presence checks only.
 ${previousFailure ? `\nThe previous verification failed. Fix these concrete failures before reporting completion:\n${previousFailure}` : ""}
 
 Return only JSON matching the supplied schema. Set status to completed only after the assigned step's success criteria are actually satisfied. Set needsHumanReview to true if requirements are ambiguous, risky, or cannot be verified.`;
@@ -838,28 +881,18 @@ function planTouchesDatabase(plan: FeaturePlan) {
 }
 
 async function verify(context: RunContext, label: string) {
-  const checks: Array<[string, string, string[]]> = [
-    [`${label}-lint`, command("npm"), ["run", "lint"]],
-    [`${label}-typecheck`, command("npm"), ["run", "typecheck"]],
-    [`${label}-prisma-generate`, command("npm"), ["run", "db:generate"]],
-    [`${label}-playwright`, command("npm"), ["run", "test:e2e"]],
-  ];
-
-  if (existsSync(join(context.root, "prisma", "migrations"))) {
-    checks.splice(3, 0, [`${label}-prisma-status`, command("npm"), ["run", "db:migrate:status"]]);
-  } else {
-    await appendEvent(context, "verification_skipped", {
-      check: "prisma-migrate-status",
-      reason: "No Prisma migration directory exists yet.",
-    });
+  const checks = [...context.project.verification.commands];
+  if (context.project.database?.migrationStatus) {
+    checks.push(context.project.database.migrationStatus);
   }
 
   const results: CommandResult[] = [];
-  for (const [checkLabel, executable, args] of checks) {
-    const environment = checkLabel.endsWith("-playwright")
-      ? { ...context.verificationEnvironment, AI_LOOP_ARTIFACT_DIR: join(context.runDirectory, "evidence", "playwright") }
+  for (const check of checks) {
+    const isBrowserCheck = context.project.browser?.testFramework !== undefined && check.id.toLowerCase().includes(context.project.browser.testFramework.toLowerCase());
+    const environment = isBrowserCheck
+      ? { ...context.verificationEnvironment, AI_LOOP_ARTIFACT_DIR: join(context.runDirectory, "evidence", "browser") }
       : context.verificationEnvironment;
-    const result = await runProcess(context, checkLabel, executable, args, context.root, environment);
+    const result = await runConfiguredCommand(context, `${label}-${check.id}`, check, environment);
     results.push(result);
     if (result.exitCode !== 0) {
       break;
@@ -988,7 +1021,7 @@ async function listTextArtifacts(directory: string): Promise<string[]> {
 }
 
 function hasUnredactedSecretPattern(text: string) {
-  const unredactedEnvAssignment = sensitiveEnvironmentKeys.some((key) =>
+  const unredactedEnvAssignment = Array.from(sensitiveEnvironmentKeys).some((key) =>
     new RegExp(`${key}\\s*=\\s*(?!\\[REDACTED\\])\\S+`, "i").test(text),
   );
   return (
@@ -1018,8 +1051,27 @@ async function main() {
     process.exitCode = 1;
     return;
   }
+  let loadedProject: { config: ProjectConfig; path: string };
+  try {
+    loadedProject = await loadProjectConfig(root);
+  } catch (error) {
+    process.stderr.write(`${error instanceof Error ? error.message : "Invalid project configuration"}\n`);
+    process.exitCode = 1;
+    return;
+  }
+  registerSensitiveEnvironmentKeys(loadedProject.config.environment?.requiredVariables ?? []);
+  if (options.validateProject) {
+    process.stdout.write(`Project configuration valid: ${loadedProject.path}\n`);
+    return;
+  }
   const { feature, planFile, runtime } = options;
+  if (!feature) {
+    process.stderr.write("A feature is required unless --validate-project is used.\n");
+    process.exitCode = 1;
+    return;
+  }
   const id = runId();
+  const configuredUrl = process.env.AI_LOOP_HEALTH_URL ?? loadedProject.config.application?.healthUrl;
   const runDirectory = join(root, ".ai-loop", "runs", id);
   await mkdir(runDirectory, { recursive: true });
 
@@ -1031,11 +1083,15 @@ async function main() {
     baseRevision: "",
     branch: "",
     runtime,
-    verificationEnvironment: { ...process.env, PLAYWRIGHT_BASE_URL: baseUrl },
+    project: loadedProject.config,
+    verificationEnvironment: {
+      ...process.env,
+      ...(configuredUrl ? { PLAYWRIGHT_BASE_URL: configuredUrl } : {}),
+    },
   };
 
   await writeFile(join(runDirectory, "feature.md"), `# Feature Request\n\n${feature}\n`, "utf8");
-  await appendEvent(context, "run_started", { feature, baseUrl, runtime, version: "v2" });
+  await appendEvent(context, "run_started", { feature, healthUrl: configuredHealthUrl(context), runtime, project: context.project.project, version: "v3" });
 
   try {
     context.baseRevision = await gitOutput(context, "base-revision", ["rev-parse", "HEAD"]);
@@ -1051,7 +1107,7 @@ async function main() {
     const resultSchema = join(context.root, "scripts", "schemas", "agent-result.schema.json");
     const plan = normalizePlan(planFile
       ? (JSON.parse(await readFile(resolve(planFile), "utf8")) as FeaturePlan)
-      : ((await invokeAgent(context, "plan", "read-only", planPrompt(feature), planSchema)) as FeaturePlan));
+      : ((await invokeAgent(context, "plan", "read-only", planPrompt(context), planSchema)) as FeaturePlan));
     validatePlan(plan, feature);
     await writeFile(join(context.runDirectory, "plan.json"), `${JSON.stringify(plan, null, 2)}\n`, "utf8");
     await appendEvent(context, "plan_accepted", { plan, source: planFile ? resolve(planFile) : "planner" });
@@ -1073,10 +1129,12 @@ async function main() {
       completed.add(next.id);
     }
 
-    const build = await runProcess(context, "final-build", command("npm"), ["run", "build"]);
-    evidence.push(build);
-    if (build.exitCode !== 0) {
-      throw new HumanReviewRequired(`Final build failed. See ${build.outputFile}.`);
+    if (context.project.verification.finalBuild) {
+      const build = await runConfiguredCommand(context, "final-build", context.project.verification.finalBuild);
+      evidence.push(build);
+      if (build.exitCode !== 0) {
+        throw new HumanReviewRequired(`Final build failed. See ${build.outputFile}.`);
+      }
     }
 
     let review: AgentResult | undefined;
@@ -1123,9 +1181,11 @@ async function main() {
 
       const recoveryVerification = await verify(context, `recovery-${reviewAttempt}`);
       evidence.push(...recoveryVerification);
-      const recoveryBuild = await runProcess(context, `recovery-${reviewAttempt}-build`, command("npm"), ["run", "build"]);
-      evidence.push(recoveryBuild);
-      if (failedChecks(recoveryVerification).length > 0 || recoveryBuild.exitCode !== 0) {
+      const recoveryBuild = context.project.verification.finalBuild
+        ? await runConfiguredCommand(context, `recovery-${reviewAttempt}-build`, context.project.verification.finalBuild)
+        : undefined;
+      if (recoveryBuild) evidence.push(recoveryBuild);
+      if (failedChecks(recoveryVerification).length > 0 || recoveryBuild?.exitCode !== undefined && recoveryBuild.exitCode !== 0) {
         throw new HumanReviewRequired(
           `Recovery verification failed. Review logs in ${context.runDirectory}.`,
           "reviewer_rejected_evidence",
